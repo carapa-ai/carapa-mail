@@ -4,6 +4,7 @@ import { ImapFlow } from 'imapflow';
 import { IMAP_PROXY_PORT } from '../config.js';
 import { getAllAccounts, getAccountById, getAccountByEmail, type Account } from '../accounts.js';
 import { sanitizeBody, sanitizeHtml } from '../imap/sanitizer.js';
+import { simpleParser } from 'mailparser';
 import { parseHeaders, SECURITY_HEADERS } from '../email/parser.js';
 import { findBodyPart, htmlToText } from '../email/html-text.js';
 import { logger } from '../logger.js';
@@ -218,27 +219,42 @@ export async function getMessage(folder: string, uid: number, accountId?: string
     // Parse security-relevant headers
     const rawHeaders = msg.headers ? parseHeaders(msg.headers) : {};
 
-    // Get text body (unsanitized — sanitization deferred to tools.ts after AI filter).
-    // Falls back to the HTML part (converted to text) for HTML-only emails.
-    let bodyText = '';
-    const bodyPart = findBodyPart(msg.bodyStructure);
-    if (bodyPart) {
-      const { content } = await c.download(String(uid), bodyPart.part, { uid: true });
-      const chunks: Buffer[] = [];
-      for await (const chunk of content) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      bodyText = Buffer.concat(chunks).toString('utf-8');
-      if (bodyPart.isHtml) bodyText = htmlToText(bodyText);
-    }
-
-    // Download full RFC822 source for attachment scanning
-    const { content: rawContent } = await c.download(String(uid), undefined, { uid: true });
+    // Download full RFC822 source first — needed for attachment scanning and as a body
+    // fallback. imapflow's download() returns `false` when the fetch fails, so guard the
+    // destructure (an unguarded `{ content }` here threw "undefined is not an object").
+    const rawDl = await c.download(String(uid), undefined, { uid: true });
+    if (!rawDl?.content) return null;
     const rawChunks: Buffer[] = [];
-    for await (const chunk of rawContent) {
+    for await (const chunk of rawDl.content) {
       rawChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     const rawSource = Buffer.concat(rawChunks);
+
+    // Get text body (unsanitized — sanitization deferred to tools.ts after AI filter).
+    // Falls back to the HTML part (converted to text) for HTML-only emails. A targeted
+    // BODY[n] fetch is cheap, but some servers (e.g. Yahoo) return `false` for it; in that
+    // case recover the body from the full source we already have instead of failing the read.
+    let bodyText = '';
+    const bodyPart = findBodyPart(msg.bodyStructure);
+    if (bodyPart) {
+      const dl = await c.download(String(uid), bodyPart.part, { uid: true });
+      if (dl?.content) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of dl.content) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        bodyText = Buffer.concat(chunks).toString('utf-8');
+        if (bodyPart.isHtml) bodyText = htmlToText(bodyText);
+      }
+    }
+    // The chosen part can be present-but-empty: many senders ship a multipart/alternative
+    // whose text/plain alternative is blank and put all real content in the text/html part.
+    // Treat a whitespace-only body as empty and recover from the full source via simpleParser
+    // (which also decodes quoted-printable/charset the targeted part download leaves raw).
+    if (!bodyText.trim()) {
+      const parsed = await simpleParser(rawSource);
+      bodyText = parsed.text?.trim() ? parsed.text : (parsed.html ? htmlToText(parsed.html) : '');
+    }
 
     const attachments = findAttachments(msg.bodyStructure);
 

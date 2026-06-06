@@ -52,6 +52,9 @@ export function htmlToText(html: string): string {
       return Number.isFinite(code) ? String.fromCharCode(code) : '';
     })
     .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]*\n[ \t]*\n+/g, '\n\n')
+    // Collapse any whitespace run that spans a line break into a single newline. Table-heavy
+    // layouts (e.g. invoices) emit long runs of empty lines between cells; one pass of a
+    // "3+ newlines" regex left most of them, so match the whole run including interleaved spaces.
+    .replace(/[ \t]*\n[\s]*/g, '\n')
     .trim();
 }

@@ -11,6 +11,7 @@ import { relayRawMessage } from '../smtp/relay.js';
 import { getAllAccounts } from '../accounts.js';
 import { AUTO_QUARANTINE, FILTER_CONFIDENCE_THRESHOLD, ATTACHMENT_LINK_TTL_MS } from '../config.js';
 import type { EmailSummary as FilterEmailSummary } from '../types.js';
+import { logger } from '../logger.js';
 import {
   listFolders,
   listMessages,
@@ -254,10 +255,11 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
       account: z.string().optional().describe('Account ID or email (default: first account)'),
     },
     async (args: { uid: number; folder?: string; account?: string }) => {
+      const folder = args.folder || 'INBOX';
+      logger.info('mcp', `read_email: account=${args.account ?? '(default)'} folder=${folder} uid=${args.uid}`);
       try {
         const { account: acc, err } = requireAccount(args.account, 'receive');
         if (err) return err;
-        const folder = args.folder || 'INBOX';
 
         const gate = await gateInboundMessage(folder, args.uid, acc.id);
         if (!gate.ok) return gate.error;
@@ -266,6 +268,7 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
         gate.message.body_text = sanitizeMessageBody(gate.message.body_text);
         return text(gate.message);
       } catch (e: any) {
+        logger.error('mcp', `read_email failed (uid=${args.uid}, folder=${folder}): ${e?.stack || e?.message || e}`);
         return error(`Failed to read email: ${e.message}`);
       }
     },
