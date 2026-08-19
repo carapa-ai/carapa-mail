@@ -45,6 +45,7 @@ services:
     networks:
       - default
       - egress_proxy
+      - agent_egress
 
 volumes:
   store:
@@ -58,6 +59,9 @@ secrets:
     file: ${SECRETS_DIR}/carapa_mail_encryption_key
 
 
-networks:  
+networks:
   egress_proxy:
     external: true
+  agent_egress:
+    external: true
+
