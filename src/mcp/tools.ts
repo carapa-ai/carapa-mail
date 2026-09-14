@@ -12,6 +12,8 @@ import { getAllAccounts } from '../accounts.js';
 import { AUTO_QUARANTINE, FILTER_CONFIDENCE_THRESHOLD, ATTACHMENT_LINK_TTL_MS } from '../config.js';
 import type { EmailSummary as FilterEmailSummary } from '../types.js';
 import { logger } from '../logger.js';
+import { threadingSchema } from './threading.js';
+import { buildOutboundMessage } from './outbound-message.js';
 import {
   listFolders,
   listMessages,
@@ -19,6 +21,7 @@ import {
   searchMessages,
   deleteMessages,
   moveMessages,
+  markMessagesRead,
   resolveAccount,
   sanitizeMessageBody,
   type McpMode,
@@ -53,9 +56,9 @@ function error(msg: string) {
   return { content: [{ type: 'text' as const, text: msg }], isError: true };
 }
 
-function makeRequireAccount(allowedAccountIds: string[]) {
+function makeRequireAccount(allowedAccountIds: string[], resolve: typeof resolveAccount) {
   return function requireAccount(accountParam: string | undefined, mode: McpMode) {
-    const acc = resolveAccount(accountParam, mode);
+    const acc = resolve(accountParam, mode);
     if (!acc) {
       const label = mode === 'send' ? 'MCP send' : mode === 'delete' ? 'MCP delete' : 'MCP receive';
       const msg = accountParam
@@ -173,8 +176,8 @@ async function gateInboundMessage(folder: string, uid: number, accountId: string
  *   resolved per-request from the calling ingress so links point back through the same
  *   path the caller used. `/attachments/<token>` is appended to it.
  */
-export function registerTools(s: McpServer, allowedAccountIds: string[], attachmentBase: string) {
-  const requireAccount = makeRequireAccount(allowedAccountIds);
+export function registerTools(s: McpServer, allowedAccountIds: string[], attachmentBase: string, resolve: typeof resolveAccount = resolveAccount) {
+  const requireAccount = makeRequireAccount(allowedAccountIds, resolve);
   const tool = s.tool.bind(s) as (
     name: string,
     description: string,
@@ -385,8 +388,9 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
       body: z.string().describe('Plain text email body'),
       html: z.string().optional().describe('Optional HTML email body'),
       account: z.string().optional().describe('Account ID or email to send from (default: first account)'),
+      ...threadingSchema,
     },
-    async (args: { to: string; subject: string; body: string; html?: string; account?: string }) => {
+    async (args: { to: string; subject: string; body: string; html?: string; account?: string; inReplyTo?: string; references?: string[] }) => {
       try {
         const { account: acc, err } = requireAccount(args.account, 'send');
         if (err) return err;
@@ -404,39 +408,7 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
 
         const domain = from.split('@')[1] || 'localhost';
         const messageId = `<${Date.now()}.${crypto.randomUUID()}@${domain}>`;
-        const boundary = `----=_Part_${Date.now().toString(36)}`;
-
-        let rawParts = [
-          `From: ${from}`,
-          `To: ${args.to}`,
-          `Subject: ${args.subject}`,
-          `Date: ${new Date().toUTCString()}`,
-          `Message-ID: ${messageId}`,
-          `MIME-Version: 1.0`,
-        ];
-
-        if (args.html) {
-          rawParts.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
-          rawParts.push('');
-          rawParts.push(`--${boundary}`);
-          rawParts.push('Content-Type: text/plain; charset=utf-8');
-          rawParts.push('Content-Transfer-Encoding: quoted-printable');
-          rawParts.push('');
-          rawParts.push(args.body);
-          rawParts.push(`--${boundary}`);
-          rawParts.push('Content-Type: text/html; charset=utf-8');
-          rawParts.push('Content-Transfer-Encoding: quoted-printable');
-          rawParts.push('');
-          rawParts.push(args.html);
-          rawParts.push(`--${boundary}--`);
-        } else {
-          rawParts.push('Content-Type: text/plain; charset=utf-8');
-          rawParts.push('Content-Transfer-Encoding: quoted-printable');
-          rawParts.push('');
-          rawParts.push(args.body);
-        }
-
-        const rawEml = Buffer.from(rawParts.join('\r\n'));
+        const rawEml = await buildOutboundMessage({ ...args, from, messageId });
 
         // Outbound AI filter (same as SMTP handler)
         const emailSummary: FilterEmailSummary = {
@@ -499,6 +471,27 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
         return text({ sent: true, message_id: messageId, to: args.to, from });
       } catch (e: any) {
         return error(`Failed to send: ${e.message}`);
+      }
+    },
+  );
+
+  tool(
+    'carapamail_mark_read',
+    'Mark emails read or unread by UID.',
+    {
+      account: z.string().optional(),
+      folder: z.string().optional(),
+      uids: z.array(z.coerce.number().int().positive()).min(1).max(100),
+      seen: z.boolean(),
+    },
+    async (args: { account?: string; folder?: string; uids: number[]; seen: boolean }) => {
+      try {
+        const { account: acc, err } = requireAccount(args.account, 'receive');
+        if (err) return err;
+        const updated = await markMessagesRead(args.folder || 'INBOX', args.uids, args.seen, acc.id);
+        return text({ updated, seen: args.seen });
+      } catch (e: any) {
+        return error(`Failed to update read state: ${e.message}`);
       }
     },
   );

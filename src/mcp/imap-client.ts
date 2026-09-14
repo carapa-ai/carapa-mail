@@ -6,7 +6,7 @@ import { getAllAccounts, getAccountById, getAccountByEmail, type Account } from 
 import { sanitizeBody, sanitizeHtml } from '../imap/sanitizer.js';
 import { simpleParser } from 'mailparser';
 import { parseHeaders, SECURITY_HEADERS } from '../email/parser.js';
-import { findBodyPart, htmlToText } from '../email/html-text.js';
+import { htmlToText } from '../email/html-text.js';
 import { logger } from '../logger.js';
 
 
@@ -102,6 +102,9 @@ export interface EmailSummary {
 
 export interface EmailDetail extends EmailSummary {
   cc: string;
+  replyTo: string;
+  messageId: string;
+  references: string[];
   body_text: string;
   attachments: { name: string; type: string; size: number }[];
   rawHeaders: Record<string, string>;
@@ -112,6 +115,7 @@ export interface FolderInfo {
   path: string;
   total: number;
   unseen: number;
+  specialUse?: string;
 }
 
 function formatAddress(addrs?: { name?: string; address?: string }[]): string {
@@ -150,6 +154,7 @@ export async function listFolders(accountId?: string): Promise<FolderInfo[]> {
       path: m.path,
       total: m.status?.messages ?? 0,
       unseen: m.status?.unseen ?? 0,
+      specialUse: m.specialUse,
     }));
 }
 
@@ -199,8 +204,8 @@ export interface GetMessageResult {
   rawSource: Buffer;
 }
 
-export async function getMessage(folder: string, uid: number, accountId?: string): Promise<GetMessageResult | null> {
-  const c = await getClient(accountId);
+export async function getMessage(folder: string, uid: number, accountId?: string, clientForAccount: typeof getClient = getClient): Promise<GetMessageResult | null> {
+  const c = await clientForAccount(accountId);
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
     const mailbox = c.mailbox;
@@ -210,7 +215,7 @@ export async function getMessage(folder: string, uid: number, accountId?: string
       envelope: true,
       flags: true,
       bodyStructure: true,
-      headers: SECURITY_HEADERS,
+      headers: [...SECURITY_HEADERS, 'message-id', 'references'],
       uid: true,
     }, { uid: true });
 
@@ -229,32 +234,11 @@ export async function getMessage(folder: string, uid: number, accountId?: string
       rawChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     const rawSource = Buffer.concat(rawChunks);
+    const parsed = await simpleParser(rawSource);
 
-    // Get text body (unsanitized — sanitization deferred to tools.ts after AI filter).
-    // Falls back to the HTML part (converted to text) for HTML-only emails. A targeted
-    // BODY[n] fetch is cheap, but some servers (e.g. Yahoo) return `false` for it; in that
-    // case recover the body from the full source we already have instead of failing the read.
-    let bodyText = '';
-    const bodyPart = findBodyPart(msg.bodyStructure);
-    if (bodyPart) {
-      const dl = await c.download(String(uid), bodyPart.part, { uid: true });
-      if (dl?.content) {
-        const chunks: Buffer[] = [];
-        for await (const chunk of dl.content) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        bodyText = Buffer.concat(chunks).toString('utf-8');
-        if (bodyPart.isHtml) bodyText = htmlToText(bodyText);
-      }
-    }
-    // The chosen part can be present-but-empty: many senders ship a multipart/alternative
-    // whose text/plain alternative is blank and put all real content in the text/html part.
-    // Treat a whitespace-only body as empty and recover from the full source via simpleParser
-    // (which also decodes quoted-printable/charset the targeted part download leaves raw).
-    if (!bodyText.trim()) {
-      const parsed = await simpleParser(rawSource);
-      bodyText = parsed.text?.trim() ? parsed.text : (parsed.html ? htmlToText(parsed.html) : '');
-    }
+    // Parse MIME once so quoted-printable/base64 and non-UTF8 messages are
+    // decoded correctly. AI inspection still receives the unsanitized body.
+    const bodyText = parsed.text?.trim() ? parsed.text : (parsed.html ? htmlToText(parsed.html) : '');
 
     const attachments = findAttachments(msg.bodyStructure);
 
@@ -264,6 +248,9 @@ export async function getMessage(folder: string, uid: number, accountId?: string
         from: formatAddress(msg.envelope?.from),
         to: formatAddress(msg.envelope?.to),
         cc: formatAddress(msg.envelope?.cc),
+        replyTo: parsed.replyTo?.value[0]?.address || parsed.from?.value[0]?.address || '',
+        messageId: parsed.messageId || '',
+        references: typeof parsed.references === 'string' ? [parsed.references] : parsed.references || [],
         subject: msg.envelope?.subject || '',
         date: msg.envelope?.date?.toISOString() || '',
         seen: msg.flags?.has('\\Seen') || false,
@@ -362,7 +349,22 @@ export async function moveMessages(folder: string, uids: number[], destination: 
   const c = await getClient(accountId);
   const lock = await c.getMailboxLock(folder);
   try {
-    await c.messageMove(uids, destination, { uid: true });
+    const moved = await c.messageMove(uids, destination, { uid: true });
+    if (!moved) throw new Error('Could not move messages');
+    return uids.length;
+  } finally {
+    lock.release();
+  }
+}
+
+export async function markMessagesRead(folder: string, uids: number[], seen: boolean, accountId?: string, clientForAccount: typeof getClient = getClient): Promise<number> {
+  const c = await clientForAccount(accountId);
+  const lock = await c.getMailboxLock(folder);
+  try {
+    const changed = seen
+      ? await c.messageFlagsAdd(uids, ['\\Seen'], { uid: true })
+      : await c.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
+    if (!changed) throw new Error('Could not update message read state');
     return uids.length;
   } finally {
     lock.release();
