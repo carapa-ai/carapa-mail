@@ -1,7 +1,7 @@
 // Required Notice: Copyright Regun Software SRL (https://carapa.ai)
 
 import { randomUUID } from 'crypto';
-import { insertQuarantine, getQuarantineEntry, updateQuarantineStatus } from '../db/index.js';
+import { insertQuarantine, getQuarantineEntry, updateQuarantineStatus, claimQuarantineRelease } from '../db/index.js';
 import type { ParsedMail } from './parser.js';
 import type { FilterDecision } from '../types.js';
 
@@ -35,10 +35,7 @@ export async function quarantineMessage(
 }
 
 export async function releaseFromQuarantine(id: string): Promise<Buffer | null> {
-  const entry = await getQuarantineEntry(id);
-  if (!entry || entry.status !== 'pending') return null;
-  await updateQuarantineStatus(id, 'released');
-  return Buffer.from(entry.raw_eml);
+  return claimQuarantineRelease(id);
 }
 
 export async function deleteFromQuarantine(id: string): Promise<boolean> {

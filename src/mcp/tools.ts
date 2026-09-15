@@ -4,8 +4,10 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import { simpleParser } from 'mailparser';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { getStats, getScan, recordScan, logAudit, getMatchingRules, createAttachmentToken } from '../db/index.js';
+import { getStats, getScan, recordScan, logAudit, getMatchingRules, createAttachmentToken, isWhitelisted } from '../db/index.js';
+import { senderAddress } from '../email/sender.js';
 import { inspectEmail } from '../agent/filter.js';
+import { withContentWarning } from '../agent/inbound-policy.js';
 import { scanAttachments } from '../email/attachment-scanner.js';
 import { relayRawMessage } from '../smtp/relay.js';
 import { getAllAccounts } from '../accounts.js';
@@ -95,6 +97,7 @@ async function gateInboundMessage(folder: string, uid: number, accountId: string
     if (existing.action !== 'pass') {
       return { ok: false, error: error(`Email blocked by security filter: ${existing.reason}`) };
     }
+    message.body_text = withContentWarning(message.body_text, existing.reason);
     return { ok: true, message, rawSource, uidValidity };
   }
 
@@ -138,6 +141,8 @@ async function gateInboundMessage(folder: string, uid: number, accountId: string
       confidence: 1,
       categories: [] as string[],
     };
+  } else if (senderAddress(message.from) && await isWhitelisted(accountId, senderAddress(message.from)!)) {
+    decision = { action: 'pass' as const, reason: 'Sender is whitelisted for this account', confidence: 1, categories: ['whitelisted'] };
   } else if (!AUTO_QUARANTINE && !isInbox) {
     // Log-only mode — but INBOX always gets AI-filtered for MCP agents
     decision = { action: 'pass' as const, reason: 'Log-only mode', confidence: 1, categories: [] as string[] };
@@ -168,6 +173,7 @@ async function gateInboundMessage(folder: string, uid: number, accountId: string
     return { ok: false, error: error(`Email blocked by security filter: ${decision.reason}`) };
   }
 
+  message.body_text = withContentWarning(message.body_text, decision.reason);
   return { ok: true, message, rawSource, uidValidity };
 }
 

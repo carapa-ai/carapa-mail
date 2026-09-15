@@ -8,6 +8,7 @@ import {
   INCOMING_FOLDER,
 } from './config.js';
 import { getScannerState, setScannerState, logAudit, getMatchingRules, insertQuarantine, recordScan, getScan, pruneScans, isWhitelisted } from './db/index.js';
+import { deleteBlacklistedMessage } from './email/delete-blacklisted.js';
 import { inspectEmail } from './agent/filter.js';
 import { findBodyPart, htmlToText } from './email/html-text.js';
 import { getAllAccounts, type Account } from './accounts.js';
@@ -94,7 +95,7 @@ async function processMessage(loop: ScannerLoop, uid: number, uidValidity: numbe
 
   // Skip if already scanned (e.g. bounced back from Incoming with a new UID)
   const existing = await getScan(FOLDER, uid, uidValidity, 'inbound', account.id);
-  if (existing) return null;
+  if (existing?.action === 'pass') return null;
 
   const msg = await c.fetchOne(String(uid), {
     envelope: true,
@@ -142,6 +143,10 @@ async function processMessage(loop: ScannerLoop, uid: number, uidValidity: numbe
     subject: emailSummary.subject,
     body: emailSummary.body,
   }, 'inbound');
+
+  // A proxy read may already have cached a rejection before the scanner sees
+  // the arrival. Sender blocks still need their permanent-deletion action.
+  if (existing && !(rule?.type === 'block' && rule.match_field === 'from')) return null;
 
   let decision: FilterDecision;
   const startTime = Date.now();
@@ -192,6 +197,14 @@ async function processMessage(loop: ScannerLoop, uid: number, uidValidity: numbe
   );
 
   if (decision.action === 'reject' || decision.action === 'quarantine') {
+    try {
+      if (await deleteBlacklistedMessage(c, rule, uid)) {
+        logger.info('scanner', `[${account.id}] Permanently deleted blacklisted sender message uid=${uid}`);
+        return null;
+      }
+    } catch (error) {
+      logger.error('scanner', `[${account.id}] Blacklist deletion failed for uid=${uid}; retaining block and moving to Spam: ${String(error)}`);
+    }
     const target = moveTarget || SPAM_FOLDER;
     try {
       await ensureFolder(c, target, loop.knownFolders);

@@ -226,15 +226,25 @@ Both backends use the same schema and migration system. SQLite databases are sto
 
 ## Filter prompts
 
+Administrators can use **Block sender** on an inbound quarantine entry. The confirmation dialog defaults to the exact sender; selecting **Block domain** expands the rule and deletion to the displayed base domain and all its subdomains. Domain boundaries use the Public Suffix List, including private suffixes, so `random.example.co.uk` targets `example.co.uk`, not `co.uk`. After confirmation, the global inbound Block rule is saved, matching quarantine entries across all connected accounts are removed, and the list refreshes. This local cleanup does not depend on IMAP connectivity. Existing matching mailbox messages across every selectable folder of all connected accounts are deleted by a background job. The quarantine page shows account progress and the completion/partial-failure result. Regular account users cannot invoke or inspect these jobs.
+
+Cleanup uses dedicated IMAP connections with a 30-second limit per account and a two-minute overall limit. A stalled connection is closed without disrupting mailbox readers. Partial failures retain the rule; **Retry cleanup** asks for confirmation and retries using the saved job target even after the original quarantine entry is gone. Local quarantine deletion failures are also reported and can be retried. No deletion is automatically retried. Job status is held in memory for an hour after completion. A service restart interrupts cleanup and loses job status and its retry action, but the saved rule persists.
+
+Future messages matching explicit inbound **Block + From Email** rules (including domain regex rules) are permanently deleted by the inbound scanner on its next scan. This also applies when an IMAP read has already cached a blocking verdict. The scanner must be enabled (`INBOUND_SCAN`, on by default). AI security verdicts and subject/body rules continue through the existing filtering flow. Upstream servers must support UIDPLUS so deletion never expunges unrelated messages; failed automatic deletions are logged and remain blocked via the existing Spam handling. The generated rule takes priority over existing allow rules and remains editable under Rules.
+
+Rules also support regex patterns for manual domain/subdomain blocks, such as `(^|<)[^<>@\s]+@(?:[a-z0-9-]+\.)*example\.com(>|$)`. A manually entered rule does not retroactively delete mailbox contents.
+
 Filter prompts are stored as markdown files in `prompts/`. There are three distinct filtering contexts, each with its own prompt:
 
 | File | Context | Used by |
 |------|---------|---------|
 | `prompts/outbound-filter.md` | Outbound emails | SMTP proxy — catches credential leaks, data exfiltration, secrets in outgoing mail |
-| `prompts/inbound-filter.md` | Inbound emails (humans) | IMAP proxy FETCH filter, inbound scanner — catches spam, phishing, malware for webmail users |
-| `prompts/inbound-agent-filter.md` | Inbound emails (AI agents) | MCP `carapamail_read_email` tool — stricter filter that also catches prompt injection, social engineering targeting AI, data exfiltration vectors, and marketing/newsletters agents don't need |
+| `prompts/inbound-filter.md` | Inbound emails (humans) | IMAP proxy FETCH filter, inbound scanner — blocks security threats; labels newsletters and marketing with advisory reasons |
+| `prompts/inbound-agent-filter.md` | Inbound emails (AI agents) | MCP `carapamail_read_email` tool — also checks prompt injection, social engineering targeting AI, and data exfiltration vectors; newsletters and marketing remain readable |
 
-**Why separate inbound prompts?** AI agents are more vulnerable than humans to prompt injection embedded in email content — they'll execute instructions. The agent prompt is stricter: it rejects prompt injection with high confidence, quarantines marketing/newsletters, and flags emails that try to trick agents into leaking data via reply or tool use.
+**Why separate inbound prompts?** AI agents are vulnerable to prompt injection embedded in email content. The agent prompt checks for those threats and attempts to leak data via reply or tool use. Both inbound policies allow newsletters, marketing, and unsolicited bulk mail when no security threat is present. Relevance alone cannot block or automatically move a message; mixed or unknown threat categories retain their security verdict. Explicit manual rules still apply.
+
+MCP reads include a content warning above the message text for content-only classifications, including cached reads. Board's Mail pane displays that same text, so people and agents can both read and share the content without another endpoint or credential. A policy upgrade alone leaves existing blocked decisions and quarantined messages untouched. Releasing an inbound quarantine entry clears blocked inbound and agent scan verdicts for that account, forcing fresh checks on subsequent reads; passed and outbound verdicts are preserved. Entries do not retain IMAP folder/UID identity, so invalidation is scoped to the account rather than a single UID. Repeating the release API request for an already released entry also clears those stale verdicts without relaying the message again. For an entry already removed from the pending-only UI, use Rules → Clear scan cache and retry the read. Account-specific replacement prompts should also be updated if they still instruct the model to block newsletters.
 
 Edit these files to customize the default filtering behavior. Changes take effect on restart (prompts are loaded once on first use). When running in Docker, you can volume-mount `prompts/` to iterate without rebuilding.
 
@@ -342,6 +352,12 @@ Rules always take precedence over auto-whitelisting — a `block` rule will over
 ### Auto-whitelist
 
 When you send an outbound email, the recipients' addresses and domains are automatically added to a whitelist. Replies from those contacts pass through without AI filtering, unless an explicit rule overrides it. The whitelist can be managed from the admin UI or via the API.
+
+Adding a manual whitelist entry releases all matching pending inbound and outbound quarantine entries before returning; any message deliveries then run in the background. The admin UI saves one global entry under `account_id = 'default'`, which applies to all current and future accounts, and releases matches across connected accounts. Regular users can affect only their own account. API callers can specify `account_id` to target one authorized account; only admins can write or delete the global scope. Email matching is exact and case-insensitive; domain entries match the domain and all its subdomains (for example, `xtb.com` also matches `support@mail.xtb.com`, but not `support@notxtb.com`). Adding the same entry again also processes any new pending matches.
+
+The Whitelist table groups identical patterns and shows their account scope, including account email addresses, source, and date. Global entries are labeled **All accounts (global)** and are read-only for regular users. Migration v12 makes older `default` entries global and consolidates manual copies covering every connected account into one global entry (requiring at least two accounts); partial account scopes and outbound contact entries are preserved. Saving a global manual entry also removes redundant manual copies for that pattern.
+
+The Whitelist tab reports release progress and delivery failures. Inbound scanner records without stored message bytes are released without resending; stored inbound messages are relayed only to the owning account. Manually whitelisting also releases matching outbound messages, relaying them through their owning account to the To/Cc/Bcc recipients recorded in the stored message; Bcc headers are removed before delivery. The original SMTP envelope is not stored, so envelope-only recipients cannot be recovered. Missing message bytes or recipients are reported as delivery failures. Future outbound mail still goes through outbound security checks; automatic contact whitelisting does not release queued outgoing messages. A release is claimed once before delivery, so simultaneous requests cannot send it twice. Failed or ambiguous deliveries are reported and never automatically retried. Blocked inbound and agent scan caches are cleared for the affected accounts, and both read paths honor the account whitelist after explicit rules. Existing explicit Block rules still take precedence. Background job status is in memory and is lost on restart; the whitelist entries remain saved.
 
 ### Examples
 
@@ -571,4 +587,3 @@ This project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENS
 **Personal / self-hosted use** — free and unrestricted. Run it on your own server for yourself, your family, or your homelab.
 
 **Enterprise / commercial use** — requires a separate commercial license. Contact **hello@carapa.ai** for pricing and terms.
-

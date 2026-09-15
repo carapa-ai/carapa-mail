@@ -5,7 +5,8 @@ import { scanAttachments } from '../email/attachment-scanner.js';
 import { scanAuthenticity } from '../email/authenticity.js';
 import { toEmailSummary, parseHeaders, SECURITY_HEADERS } from '../email/parser.js';
 import { inspectEmail } from '../agent/filter.js';
-import { getScan, getScannerState, setScannerState, recordScan, logAudit, getMatchingRules } from '../db/index.js';
+import { getScan, getScannerState, setScannerState, recordScan, logAudit, getMatchingRules, isWhitelisted } from '../db/index.js';
+import { senderAddress } from '../email/sender.js';
 import { FILTER_CONFIDENCE_THRESHOLD, INCOMING_FOLDER } from '../config.js';
 import type { EmailSummary, FolderPolicy, FolderContext } from '../types.js';
 import { simpleParser } from 'mailparser';
@@ -528,7 +529,10 @@ async function filterAndSanitizeLiteral(
           categories: [] as string[],
         };
       } else {
-        decision = await inspectEmail(emailSummary, undefined, ctx.accountId);
+        const address = senderAddress(from);
+        decision = address && await isWhitelisted(ctx.accountId || 'default', address)
+          ? { action: 'pass' as const, reason: 'Sender is whitelisted for this account', confidence: 1, categories: ['whitelisted'] }
+          : await inspectEmail(emailSummary, undefined, ctx.accountId);
 
         if (decision.unavailable) {
           filterUnavailable = true;

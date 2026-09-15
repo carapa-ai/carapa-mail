@@ -42,7 +42,7 @@ The logic defines 3 distinct AI filtering contexts, each with its own system pro
 
 **Why separate inbound prompts?** AI agents executing autonomous tasks are vulnerable to prompt injection, whereas humans might just want fewer newsletters. The agent prompt (`inbound-agent`) is stricter:
 - Rejects prompt injection with high confidence.
-- Quarantines marketing/newsletters (agents don't need them).
+- Allows marketing/newsletters with a content warning; relevance alone is never a blocker.
 - Flags potential data exfiltration vectors.
 
 *(Accounts can also override these defaults with their own custom system prompts.)*

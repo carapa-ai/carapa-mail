@@ -221,12 +221,14 @@ function logout() {
 
 
 
+let statusMsgTimer = null;
+
 function showMsg(text, type) {
   const el = document.getElementById('status-msg');
+  clearTimeout(statusMsgTimer);
   el.textContent = text;
-  el.style.display = '';
-  el.className = type;
-  setTimeout(() => { el.className = ''; }, 5000);
+  el.className = 'status-' + type;
+  statusMsgTimer = setTimeout(() => { el.className = ''; el.textContent = ''; }, 5000);
 }
 
 async function loadAccounts() {
@@ -278,10 +280,14 @@ function switchMainTab(tab) {
   document.querySelectorAll('#main-ui > .tab-content').forEach(c => {
     c.classList.toggle('active', c.id === 'tab-' + tab);
   });
-  if (tab === 'quarantine') { quarantinePage = 0; loadQuarantine(); }
+  if (tab === 'quarantine') { quarantinePage = 0; loadQuarantine(); const jobId = sessionStorage.getItem('carapamail_block_job'); if (jobId && !isUser && !isGuest) { clearTimeout(blockJobPoll); watchedBlockJob = jobId; refreshBlockSenderJob(jobId); } }
   else if (tab === 'audit') { auditPage = 0; loadAuditLogs(); }
   else if (tab === 'rules') loadRules();
-  else if (tab === 'whitelist') loadWhitelist();
+  else if (tab === 'whitelist') {
+    loadWhitelist();
+    const id = sessionStorage.getItem('carapamail_whitelist_release');
+    if (id) { watchedWhitelistRelease = id; refreshWhitelistRelease(id); }
+  }
   else if (tab === 'stats') loadStats();
 }
 
@@ -299,14 +305,17 @@ async function loadQuarantine() {
     html += list.map(e => {
       const preview = e.body_preview ? e.body_preview.substring(0, 100).replace(/\s+/g, ' ') : '';
       return `
-      <tr>
-        <td style="white-space:nowrap; vertical-align:top; color:#888; font-size:12px;">${new Date(e.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
-        <td style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:top;" title="${esc(e.from_addr || '')} &rarr; ${esc(e.to_addr || '')}">
+      <tr data-ui="quarantine-entry" data-message-id="${escAttr(e.id)}" data-direction="${escAttr(e.direction)}">
+        <td data-ui="quarantine-date" style="vertical-align:top; color:#888; font-size:12px;">
+          <div>${new Date(e.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+          <div data-ui="quarantine-direction" style="font-size:11px; margin-top:4px;">${e.direction === 'outbound' ? 'Outbound' : 'Inbound'}</div>
+          <div data-ui="quarantine-recipient" style="font-size:11px; margin-top:4px; white-space:normal; overflow-wrap:anywhere;">to: ${esc(e.to_addr || '')}</div>
+        </td>
+        <td data-ui="quarantine-sender" style="white-space:normal; overflow-wrap:anywhere; vertical-align:top;" title="${esc(e.from_addr || '')}">
           <div style="font-weight:500;">${esc(e.from_addr || '')}</div>
-          <div style="font-size:11px; color:#888;">to: ${esc(e.to_addr || '')}</div>
         </td>
         <td style="overflow:hidden; vertical-align:top;">
-          <div style="font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(e.subject)}">${esc(e.subject || '(no subject)')}</div>
+          <div data-ui="quarantine-subject" style="font-weight:500; white-space:normal; overflow-wrap:anywhere;" title="${esc(e.subject)}">${esc(e.subject || '(no subject)')}</div>
           <div style="font-size:11px;color:#666;margin-top:2px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;" title="${esc(preview)}">${esc(preview)}${e.body_preview && e.body_preview.length > 100 ? '...' : ''}</div>
         </td>
         <td style="overflow:hidden; vertical-align:top;">
@@ -317,6 +326,7 @@ async function loadQuarantine() {
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
             <button class="primary" style="padding:4px 8px;" onclick="releaseEntry('${e.id}', this)">Release</button>
             <button class="danger" style="padding:4px 8px;" onclick="deleteEntry('${e.id}', this)">Delete</button>
+            ${!isUser && !isGuest && e.direction === 'inbound' ? `<button class="danger" data-ui="quarantine-block-sender" data-entry-id="${esc(e.id)}" data-sender="${esc(e.from_addr || '')}" style="padding:4px 8px;" onclick="blockSender(this)">Block sender</button>` : ''}
           </div>
         </td>
       </tr>
@@ -330,18 +340,156 @@ async function loadQuarantine() {
 }
 
 async function releaseEntry(id, btn) {
-  if (!confirm('Release and whitelist this sender?')) return;
   const originalText = btn.textContent;
-  btn.textContent = 'Relasing...';
+  btn.textContent = 'Releasing...';
   btn.disabled = true;
   try {
-    await apiJson('/quarantine/' + id + '/release', { method: 'POST' });
-    showMsg('Message released and sender whitelisted', 'success');
+    const result = await apiJson('/quarantine/' + id + '/release', { method: 'POST' });
+    showMsg(result.alreadyReleased
+      ? 'Blocked scan cache cleared; retry reading the message'
+      : 'Message released and sender whitelisted', 'success');
     loadQuarantine();
   } catch (e) {
     showMsg('Release failed: ' + e.message, 'error');
     btn.textContent = originalText;
     btn.disabled = false;
+  }
+}
+
+let pendingSenderBlock = null;
+let openingSenderBlock = false;
+
+async function blockSender(btn) {
+  if (btn.disabled || isUser || isGuest || pendingSenderBlock || openingSenderBlock) return;
+  openingSenderBlock = true;
+  btn.disabled = true;
+  try {
+    const target = await apiJson('/quarantine/' + encodeURIComponent(btn.dataset.entryId) + '/block-sender', { signal: AbortSignal.timeout(15_000) });
+    pendingSenderBlock = { ...target, entryId: btn.dataset.entryId, busy: false, button: btn };
+    document.getElementById('block-sender-address').textContent = target.sender;
+    const checkbox = document.getElementById('block-sender-domain');
+    checkbox.checked = false;
+    checkbox.disabled = !target.domain;
+    updateBlockSenderConfirmation();
+    document.getElementById('block-sender-overlay').classList.add('active');
+    document.getElementById('block-sender-cancel').focus();
+  } catch (error) {
+    showMsg('Cannot block sender: ' + error.message, 'error');
+  } finally {
+    openingSenderBlock = false;
+    btn.disabled = false;
+  }
+}
+
+function updateBlockSenderConfirmation() {
+  if (!pendingSenderBlock) return;
+  const domain = document.getElementById('block-sender-domain').checked;
+  const target = domain
+    ? 'every sender at ' + pendingSenderBlock.domain + ' and all its subdomains'
+    : pendingSenderBlock.sender;
+  document.getElementById('block-sender-warning').textContent =
+    'Block ' + target + ' for ALL accounts? Future matching mail will be permanently deleted by the scanner. Existing matching messages in every folder (including Spam and Trash), plus quarantine copies, will be permanently deleted in the background. This cannot be undone.';
+}
+
+function hideBlockSender() {
+  if (pendingSenderBlock?.busy) return;
+  document.getElementById('block-sender-overlay').classList.remove('active');
+  const button = pendingSenderBlock?.button;
+  pendingSenderBlock = null;
+  button?.focus();
+}
+
+async function confirmBlockSender() {
+  const pending = pendingSenderBlock;
+  if (!pending || pending.busy || isUser || isGuest) return;
+  const checkbox = document.getElementById('block-sender-domain');
+  const blockDomain = checkbox.checked;
+  const target = blockDomain ? pending.domain : pending.sender;
+  if (!target) return;
+  pending.busy = true;
+  const buttons = Array.from(pending.button.closest('tr').querySelectorAll('button'));
+  const submit = document.getElementById('block-sender-submit');
+  const cancel = document.getElementById('block-sender-cancel');
+  buttons.forEach(button => { button.disabled = true; });
+  submit.disabled = cancel.disabled = checkbox.disabled = true;
+  submit.textContent = 'Saving rule…';
+  try {
+    const job = await apiJson('/quarantine/' + encodeURIComponent(pending.entryId) + '/block-sender', {
+      method: 'POST', signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ confirmed: true, blockDomain, confirmedTarget: target })
+    });
+    showMsg('Block rule saved. ' + job.result.quarantineDeleted + ' quarantine entries deleted. Mailbox cleanup is running in the background.', 'success');
+    loadQuarantine();
+    watchBlockSenderJob(job);
+  } catch (error) {
+    showMsg('Block and delete failed: ' + error.message + '. Some changes may already have completed; check before retrying.', 'error');
+  } finally {
+    pending.busy = false;
+    buttons.forEach(button => { button.disabled = false; });
+    submit.disabled = cancel.disabled = false;
+    checkbox.disabled = !pending.domain;
+    submit.textContent = 'Block and delete';
+    hideBlockSender();
+  }
+}
+
+let blockJobPoll = null;
+let watchedBlockJob = null;
+let retryableBlockJob = null;
+
+function watchBlockSenderJob(job) {
+  clearTimeout(blockJobPoll);
+  watchedBlockJob = job.id;
+  sessionStorage.setItem('carapamail_block_job', job.id);
+  renderBlockSenderJob(job);
+}
+
+function renderBlockSenderJob(job) {
+  const el = document.getElementById('block-sender-status');
+  if (!el || watchedBlockJob !== job.id) return;
+  retryableBlockJob = job.status === 'partial' ? job : null;
+  document.getElementById('block-sender-retry').hidden = !retryableBlockJob;
+  if (job.status === 'running') {
+    el.textContent = 'Deleting existing mail for ' + job.target + ' in the background: ' + job.completedAccounts + '/' + job.totalAccounts + ' accounts checked' + (job.currentAccount ? ' — ' + job.currentAccount : '') + '.';
+    blockJobPoll = setTimeout(() => refreshBlockSenderJob(job.id), 1500);
+  } else {
+    const result = job.result;
+    el.textContent = job.status === 'complete'
+      ? 'Cleanup complete for ' + job.target + ': ' + result.deleted + ' mailbox messages and ' + result.quarantineDeleted + ' quarantine copies deleted.'
+      : 'Block rule saved for ' + job.target + '; cleanup incomplete. ' + (job.error || result?.failures.map(f => (f.accountId ? f.accountId + ': ' : '') + f.error).join('; ') || '') + ' Use Retry cleanup to finish.';
+    if (job.status === 'complete') sessionStorage.removeItem('carapamail_block_job');
+    loadQuarantine();
+  }
+}
+
+async function retryBlockSenderCleanup() {
+  const job = retryableBlockJob;
+  const button = document.getElementById('block-sender-retry');
+  if (!job || button.disabled || isUser || isGuest) return;
+  if (!confirm('Reapply the block for ' + job.target + (job.blockDomain ? ' and all its subdomains' : '') + ' and retry permanent deletion across ALL accounts, including quarantine copies? This cannot be undone.')) return;
+  button.disabled = true;
+  try {
+    const next = await apiJson('/quarantine/block-sender-jobs/' + encodeURIComponent(job.id) + '/retry', {
+      method: 'POST', signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ confirmed: true, confirmedTarget: job.target })
+    });
+    loadQuarantine();
+    watchBlockSenderJob(next);
+  } catch (error) {
+    showMsg('Cleanup retry failed: ' + error.message + '. Some changes may already have completed; check before retrying.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function refreshBlockSenderJob(id) {
+  if (isUser || isGuest || watchedBlockJob !== id) return;
+  try {
+    const job = await apiJson('/quarantine/block-sender-jobs/' + encodeURIComponent(id), { signal: AbortSignal.timeout(10_000) });
+    renderBlockSenderJob(job);
+  } catch (error) {
+    if (watchedBlockJob !== id) return;
+    document.getElementById('block-sender-status').textContent = 'Cleanup status unavailable: ' + error.message + '. The saved block rule remains active. Refresh the page to check again.';
   }
 }
 
@@ -528,6 +676,23 @@ async function clearScanCache() {
   }
 }
 
+function whitelistAccountLabel(id) {
+  if (id === 'default') return 'All accounts (global)';
+  const account = accounts.find(account => account.id === id);
+  if (account) return account.email;
+  return 'Disconnected account: ' + id;
+}
+
+function groupWhitelistEntries(list) {
+  const groups = new Map();
+  for (const entry of list) {
+    const key = JSON.stringify([entry.type, entry.pattern]);
+    if (!groups.has(key)) groups.set(key, { type: entry.type, pattern: entry.pattern, entries: [] });
+    groups.get(key).entries.push(entry);
+  }
+  return Array.from(groups.values());
+}
+
 async function loadWhitelist() {
   const el = document.getElementById('whitelist-list');
   if (!el) return;
@@ -537,20 +702,27 @@ async function loadWhitelist() {
       el.innerHTML = '<div class="empty">No whitelist entries configured</div>';
       return;
     }
-    let html = '<div class="table-wrap"><table style="table-layout:fixed; width:100%;"><thead><tr><th style="width:15%;">Type</th><th style="width:auto%;">Pattern / Email</th><th style="width:15%;">Source</th><th style="width:15%;">Date added</th><th style="width:100px;"></th></tr></thead><tbody>';
-    html += list.map(e => `
-      <tr>
-        <td style="white-space:nowrap; vertical-align:top; font-weight:500;">
-          <span class="badge badge-ok">${esc(e.type)}</span>
-        </td>
-        <td style="vertical-align:top; font-family:monospace; line-break:anywhere;">${esc(e.pattern)}</td>
-        <td style="white-space:nowrap; vertical-align:top;">${esc(e.source)}</td>
-        <td style="white-space:nowrap; vertical-align:top; color:#888;">${new Date(e.created_at).toLocaleDateString()}</td>
+    let html = '<div class="table-wrap"><table style="table-layout:fixed; width:100%;"><thead><tr><th style="width:65px;">Type</th><th style="width:40%;">Pattern / Email</th><th>Accounts</th><th style="width:85px;"></th></tr></thead><tbody>';
+    html += groupWhitelistEntries(list).map(group => {
+      const ids = [...new Set(group.entries.map(e => e.account_id))];
+      const allConnected = accounts.length > 0 && accounts.every(account => ids.includes(account.id));
+      const extra = ids.filter(id => !accounts.some(account => account.id === id)).length;
+      const summary = ids.includes('default') ? 'All accounts (global)' : allConnected ? 'All connected accounts (' + accounts.length + ')' + (extra ? ' + ' + extra + ' unlinked' : '') : ids.length + ' accounts';
+      const details = group.entries.map(entry => `<div data-ui="whitelist-account" data-account-id="${escAttr(entry.account_id)}" style="margin-top:6px; overflow-wrap:anywhere;">
+        ${esc(whitelistAccountLabel(entry.account_id))}
+        <div style="font-size:12px; color:#888;">${esc(entry.source)} · ${new Date(entry.created_at).toLocaleDateString()}</div>
+      </div>`).join('');
+      const scope = ids.length === 1 ? details : `<details data-ui="whitelist-account-scope"><summary style="cursor:pointer;">${esc(summary)}</summary>${details}</details>`;
+      const targets = ids.filter(id => !isUser || id !== 'default').map(id => ({ accountId: id, label: whitelistAccountLabel(id) }));
+      return `<tr data-ui="whitelist-entry" data-pattern="${escAttr(group.pattern)}" data-type="${escAttr(group.type)}">
+        <td style="vertical-align:top;"><span class="badge badge-ok">${esc(group.type)}</span></td>
+        <td style="vertical-align:top; font-family:monospace; overflow-wrap:anywhere;">${esc(group.pattern)}</td>
+        <td style="vertical-align:top; overflow-wrap:anywhere;">${scope}</td>
         <td style="vertical-align:top; text-align:right;">
-          <button class="danger" style="padding:4px 8px;" onclick="deleteWhitelist('${esc(e.type)}', '${esc(e.pattern)}', '${esc(e.account_id)}')">Delete</button>
+          ${targets.length ? `<button class="danger" data-ui="whitelist-delete" data-type="${escAttr(group.type)}" data-pattern="${escAttr(group.pattern)}" data-targets="${escAttr(JSON.stringify(targets))}" style="padding:4px 8px;" onclick="deleteWhitelistGroup(this)">${targets.length > 1 ? 'Delete all' : 'Delete'}</button>` : '<span style="color:#888; font-size:12px;">Admin managed</span>'}
         </td>
-      </tr>
-    `).join('');
+      </tr>`;
+    }).join('');
     html += '</tbody></table></div>';
     el.innerHTML = html;
   } catch (e) {
@@ -560,6 +732,7 @@ async function loadWhitelist() {
 
 function showAddWhitelistForm() {
   document.getElementById('whitelist-form').reset();
+  document.getElementById('whitelist-scope').textContent = 'Applies to ' + (isUser ? 'your account' : 'all accounts, including future accounts') + ' and releases matching pending mail. Quarantined outgoing messages will also be sent to their recorded recipients. Domain entries include all its subdomains.';
   document.getElementById('whitelist-form-error').textContent = '';
   document.getElementById('whitelist-overlay').classList.add('active');
 }
@@ -579,12 +752,17 @@ async function handleWhitelistSubmit(e) {
   };
 
   const submitBtn = document.getElementById('whitelist-submit');
+  if (submitBtn.disabled) return;
   submitBtn.disabled = true;
   submitBtn.textContent = 'Saving...';
 
   try {
-    await apiJson('/whitelist', { method: 'POST', body: JSON.stringify(data) });
-    showMsg('Whitelist entry added', 'success');
+    const result = await apiJson('/whitelist', { method: 'POST', signal: AbortSignal.timeout(15_000), body: JSON.stringify(data) });
+    showMsg('Whitelist entry saved' + (isUser ? '' : ' for all accounts') + '. ' + result.releaseJob.released + ' quarantine entries released.', 'success');
+    loadQuarantine();
+    watchedWhitelistRelease = result.releaseJob.id;
+    sessionStorage.setItem('carapamail_whitelist_release', result.releaseJob.id);
+    renderWhitelistRelease(result.releaseJob);
     hideWhitelistForm();
     loadWhitelist();
   } catch (err) {
@@ -595,17 +773,56 @@ async function handleWhitelistSubmit(e) {
   }
 }
 
-async function deleteWhitelist(type, pattern, accountId) {
-  if (!confirm('Are you sure you want to delete this whitelist entry?')) return;
+let watchedWhitelistRelease = null;
+let whitelistReleasePoll = null;
+
+function renderWhitelistRelease(job) {
+  if (watchedWhitelistRelease !== job.id) return;
+  clearTimeout(whitelistReleasePoll);
+  const el = document.getElementById('whitelist-release-status');
+  el.textContent = (job.status === 'running' ? 'Releasing mail for ' : 'Release finished for ') + job.pattern + ': ' + job.released + ' quarantine entries released, ' + job.relayed + ' messages delivered.';
+  if (job.failures.length) el.textContent += ' Some messages could not be processed: ' + job.failures.map(f => f.error).join('; ');
+  if (job.status === 'running') {
+    whitelistReleasePoll = setTimeout(() => refreshWhitelistRelease(job.id), 1500);
+  } else {
+    sessionStorage.removeItem('carapamail_whitelist_release');
+    loadQuarantine();
+  }
+}
+
+async function refreshWhitelistRelease(id) {
+  if (isGuest || watchedWhitelistRelease !== id) return;
+  clearTimeout(whitelistReleasePoll);
   try {
-    await apiJson('/whitelist', {
-      method: 'DELETE',
-      body: JSON.stringify({ type, pattern, account_id: accountId })
-    });
-    showMsg('Whitelist entry deleted', 'success');
-    loadWhitelist();
+    const job = await apiJson('/whitelist/release-jobs/' + encodeURIComponent(id), { signal: AbortSignal.timeout(10_000) });
+    renderWhitelistRelease(job);
+  } catch (error) {
+    if (watchedWhitelistRelease !== id) return;
+    document.getElementById('whitelist-release-status').textContent = 'Release status unavailable: ' + error.message + '. The whitelist entry remains saved. Reopen this tab to check again.';
+  }
+}
+
+async function deleteWhitelistGroup(button) {
+  if (button.disabled) return;
+  const { type, pattern } = button.dataset;
+  const targets = JSON.parse(button.dataset.targets);
+  if (!confirm('Delete the whitelist entry for ' + pattern + ' from these accounts?\n\n' + targets.map(target => target.label).join('\n'))) return;
+  button.disabled = true;
+  let removed = 0;
+  try {
+    for (const target of targets) {
+      await apiJson('/whitelist', {
+        method: 'DELETE',
+        body: JSON.stringify({ type, pattern, account_id: target.accountId })
+      });
+      removed++;
+    }
+    showMsg(targets.some(target => target.accountId === 'default') ? 'Global whitelist entry deleted' : 'Whitelist entry deleted from ' + removed + (removed === 1 ? ' account' : ' accounts'), 'success');
   } catch (err) {
-    showMsg('Failed to delete entry: ' + err.message, 'error');
+    showMsg('Deleted from ' + removed + (removed === 1 ? ' account' : ' accounts') + '. Could not finish: ' + err.message, 'error');
+  } finally {
+    button.disabled = false;
+    await loadWhitelist();
   }
 }
 
@@ -710,6 +927,10 @@ function render() {
     </div>
   `).join('');
   el.innerHTML = html;
+}
+
+function escAttr(s) {
+  return esc(s).replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
 function esc(s) {

@@ -9,6 +9,7 @@ import { scanAuthenticity } from '../email/authenticity.js';
 import { scanDlp } from '../email/dlp-scanner.js';
 import { redact } from '../email/redactor.js';
 import { logger } from '../logger.js';
+import { applyInboundPolicy } from './inbound-policy.js';
 
 let client: Anthropic | null = null;
 
@@ -522,7 +523,9 @@ export async function inspectEmail(email: EmailSummary, contextOverride?: Filter
     // Analyze all chunks (sequentially to respect rate limits)
     const decisions: FilterDecision[] = [];
     for (const chunk of chunks) {
-      const decision = await analyzeChunk(chunk, filterContext, accountId);
+      // Normalize each chunk before early rejection so a newsletter-only verdict
+      // cannot prevent later chunks from being checked for actual threats.
+      const decision = applyInboundPolicy(await analyzeChunk(chunk, filterContext, accountId), filterContext);
       decisions.push(decision);
 
       // Early exit: if any chunk triggers reject, no need to continue

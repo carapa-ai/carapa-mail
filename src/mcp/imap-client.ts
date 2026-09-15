@@ -8,13 +8,14 @@ import { simpleParser } from 'mailparser';
 import { parseHeaders, SECURITY_HEADERS } from '../email/parser.js';
 import { htmlToText } from '../email/html-text.js';
 import { logger } from '../logger.js';
+import { deleteSenderWithClient } from './delete-sender.js';
 
 
 // Per-account client pool
 const clients = new Map<string, ImapFlow>();
 const connecting = new Set<string>();
 
-function createClient(account: Account): ImapFlow {
+function createClient(account: Account, pooled = true): ImapFlow {
   // Connect directly to upstream to avoid needing the plaintext localPassword
   // which is now hashed for security.
   const client = new ImapFlow({
@@ -27,13 +28,14 @@ function createClient(account: Account): ImapFlow {
     },
     logger: false,
     disableAutoIdle: true,
+    ...(pooled ? {} : { connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000 }),
     tls: {
       rejectUnauthorized: true,
     },
   });
   client.on('error', (err: Error) => {
     logger.error('mcp-imap', `[${account.id}] IMAP error: ${err.message}`);
-    clients.delete(account.id);
+    if (pooled) clients.delete(account.id);
   });
   return client;
 }
@@ -343,6 +345,12 @@ export async function deleteMessages(folder: string, uids: number[], accountId?:
   } finally {
     lock.release();
   }
+}
+
+export async function deleteMessagesFromSender(accountId: string, sender: string, domain?: string, signal?: AbortSignal) {
+  const account = getAccountById(accountId);
+  if (!account) throw new Error('Account no longer exists');
+  return deleteSenderWithClient(createClient(account, false), sender, domain, signal);
 }
 
 export async function moveMessages(folder: string, uids: number[], destination: string, accountId?: string): Promise<number> {

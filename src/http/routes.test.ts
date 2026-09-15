@@ -8,12 +8,16 @@ mock.module('../db/index.js', () => ({
     getStats: mock(async () => ({ total: 10, passed: 5 })),
     listAccounts: mock(async () => []),
     listQuarantine: mock(async () => []),
-    getQuarantineEntry: mock(async (id: string) => id === 'q1' ? { id: 'q1', account_id: 'acc1', raw_eml: Buffer.from('') } : null),
+    getQuarantineEntry: mock(async (id: string) => ['q1', 'released', 'outbound'].includes(id)
+      ? { id, account_id: 'acc1', direction: id === 'outbound' ? 'outbound' : 'inbound', status: id === 'released' ? 'released' : 'pending', raw_eml: Buffer.from('') }
+      : null),
+    clearScans: mock(async (_opts: unknown) => 1),
     listAuditLog: mock(async () => []),
     listRules: mock(async () => []),
     insertRule: mock(async () => { }),
     deleteRule: mock(async () => { }),
     autoWhitelistSender: mock(async () => { }),
+    addToWhitelist: mock(async () => {}),
     logAudit: mock(async () => { }),
 }));
 
@@ -50,6 +54,12 @@ mock.module('../agent/filter.js', () => ({
 
 // Import after mocks are set up
 import { matchRoute } from './routes.js';
+import { clearScans, addToWhitelist } from '../db/index.js';
+import { releaseFromQuarantine } from '../email/quarantine.js';
+import { relayRawMessage } from '../smtp/relay.js';
+import { startBlockSenderJob } from '../email/block-sender.js';
+import type { Account } from '../accounts.js';
+import { getAllAccounts, getAccountById } from '../accounts.js';
 
 class MockResponse {
     statusCode: number = 200;
@@ -92,6 +102,78 @@ class MockRequest {
 }
 
 describe('API Routes', () => {
+    test('admin whitelist applies to every connected account and user whitelist remains account-scoped', async () => {
+        const path = '/whitelist';
+        const route = matchRoute('POST', path)!;
+        const fixture = [{ id: 'acc1', email: 'one@test.com' }, { id: 'acc2', email: 'two@test.com' }];
+        (getAllAccounts as any).mockReturnValue(fixture);
+        (getAccountById as any).mockImplementation((id: string) => fixture.find(a => a.id === id));
+        try {
+            (addToWhitelist as any).mockClear();
+            const admin = new MockRequest({ method: 'POST', url: path, auth: { type: 'admin' }, body: JSON.stringify({ type: 'domain', pattern: 'Example.com' }) });
+            const adminRes = new MockResponse();
+            await route.handler(admin as unknown as IncomingMessage, adminRes as unknown as ServerResponse, route.params);
+            expect(adminRes.statusCode).toBe(201);
+            expect(adminRes.json().releaseJob.accountIds).toEqual(['acc1', 'acc2']);
+            expect(addToWhitelist).toHaveBeenCalledTimes(1);
+            expect(addToWhitelist).toHaveBeenCalledWith('default', 'domain', 'example.com', 'manual');
+            const userRes = new MockResponse();
+            await route.handler(new MockRequest({ method: 'POST', url: path, auth: { type: 'user', accountId: 'acc1' }, body: JSON.stringify({ type: 'email', pattern: 'news@example.com' }) }) as unknown as IncomingMessage, userRes as unknown as ServerResponse, route.params);
+            expect(userRes.statusCode).toBe(201);
+            expect(userRes.json().releaseJob.accountIds).toEqual(['acc1']);
+            const denied = new MockResponse();
+            await route.handler(new MockRequest({ method: 'POST', url: path, auth: { type: 'user', accountId: 'acc1' }, body: JSON.stringify({ type: 'email', pattern: 'news@example.com', account_id: 'acc2' }) }) as unknown as IncomingMessage, denied as unknown as ServerResponse, route.params);
+            expect(denied.statusCode).toBe(403);
+            const deleteGlobal = matchRoute('DELETE', '/whitelist')!;
+            const deleteDenied = new MockResponse();
+            await deleteGlobal.handler(new MockRequest({ method: 'DELETE', url: '/whitelist', auth: { type: 'user', accountId: 'acc1' }, body: JSON.stringify({ type: 'domain', pattern: 'example.com', account_id: 'default' }) }) as unknown as IncomingMessage, deleteDenied as unknown as ServerResponse, deleteGlobal.params);
+            expect(deleteDenied.statusCode).toBe(403);
+            const status = matchRoute('GET', '/whitelist/release-jobs/' + adminRes.json().releaseJob.id)!;
+            const hidden = new MockResponse();
+            await status.handler(new MockRequest({ method: 'GET', url: '', auth: { type: 'user', accountId: 'acc1' } }) as unknown as IncomingMessage, hidden as unknown as ServerResponse, status.params);
+            expect(hidden.statusCode).toBe(404);
+        } finally {
+            (getAllAccounts as any).mockReturnValue([]);
+            (getAccountById as any).mockImplementation((id: string) => id === 'acc1' ? { id: 'acc1', email: 'test@test.com', imap: {}, smtp: {} } : null);
+        }
+    });
+
+    test('cleanup status and retry are admin-only, and retry requires confirmation of the saved target', async () => {
+        const { job, completion } = await startBlockSenderJob('routes-retry@example.com', false, {
+            accounts: () => [{ id: 'one' }] as Account[],
+            saveRule: async () => 'rule', clearScans: async () => 0,
+            deleteQuarantine: async () => 1,
+            deleteMessages: async () => ({ deleted: 0, failures: [{ folder: 'INBOX', error: 'offline' }] }),
+        });
+        await completion;
+        for (const [method, path] of [['GET', '/quarantine/block-sender-jobs/' + job.id], ['POST', '/quarantine/block-sender-jobs/' + job.id + '/retry']]) {
+            const route = matchRoute(method, path)!;
+            for (const auth of [{ type: 'user', accountId: 'one' }, { type: 'guest' }]) {
+                const req = new MockRequest({ method, url: path, auth, body: JSON.stringify({ confirmed: true, confirmedTarget: job.target }) });
+                const res = new MockResponse();
+                await route.handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, route.params);
+                expect(res.statusCode).toBe(403);
+            }
+        }
+        const path = '/quarantine/block-sender-jobs/' + job.id + '/retry';
+        const route = matchRoute('POST', path)!;
+        for (const body of [{}, { confirmed: true, confirmedTarget: 'different@example.com' }]) {
+            const req = new MockRequest({ method: 'POST', url: path, auth: { type: 'admin' }, body: JSON.stringify(body) });
+            const res = new MockResponse();
+            await route.handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, route.params);
+            expect(res.statusCode).toBe(400);
+        }
+    });
+
+    test('block sender is admin-only and requires explicit confirmation', async () => {
+        const route = matchRoute('POST', '/quarantine/q1/block-sender')!;
+        for (const auth of [{ type: 'user', accountId: 'acc1' }, { type: 'guest' }, { type: 'admin' }]) {
+            const req = new MockRequest({ method: 'POST', url: '/quarantine/q1/block-sender', body: '{}', auth });
+            const res = new MockResponse();
+            await route.handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, route.params);
+            expect(res.statusCode).toBe(auth.type === 'admin' ? 400 : 403);
+        }
+    });
     test('Health endpoint', async () => {
         const route = matchRoute('GET', '/health');
         expect(route).not.toBeNull();
@@ -168,6 +250,7 @@ describe('API Routes', () => {
     });
 
     test('Quarantine endpoints', async () => {
+        (clearScans as any).mockClear();
         const route = matchRoute('GET', '/quarantine/q1');
         const req = new MockRequest({ method: 'GET', url: '/quarantine/q1', auth: { type: 'admin' } });
         const res = new MockResponse();
@@ -182,6 +265,44 @@ describe('API Routes', () => {
         await releaseRoute!.handler(releaseReq as unknown as IncomingMessage, releaseRes as unknown as ServerResponse, releaseRoute!.params);
         expect(releaseRes.statusCode).toBe(200);
         expect(releaseRes.json().released).toBe(true);
+        expect(releaseRes.json().scansCleared).toBe(2);
+        expect(clearScans).toHaveBeenCalledWith({ accountId: 'acc1', context: 'inbound' });
+        expect(clearScans).toHaveBeenCalledWith({ accountId: 'acc1', context: 'inbound-agent' });
+        expect(clearScans).toHaveBeenCalledTimes(2);
+    });
+
+    test('releasing an already released entry clears stale blocks without another delivery', async () => {
+        (clearScans as any).mockClear();
+        (releaseFromQuarantine as any).mockClear();
+        (relayRawMessage as any).mockClear();
+        const route = matchRoute('POST', '/quarantine/released/release')!;
+        const req = new MockRequest({ method: 'POST', url: '/quarantine/released/release', auth: { type: 'user', accountId: 'acc1' } });
+        const res = new MockResponse();
+        await route.handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, route.params);
+        expect(res.json()).toMatchObject({ released: true, alreadyReleased: true, relayed: false, scansCleared: 2 });
+        expect(releaseFromQuarantine).not.toHaveBeenCalled();
+        expect(relayRawMessage).not.toHaveBeenCalled();
+        expect(clearScans).toHaveBeenCalledTimes(2);
+    });
+
+    test('foreign-account releases cannot clear scans and outbound releases do not clear inbound scans', async () => {
+        (clearScans as any).mockClear();
+        (releaseFromQuarantine as any).mockClear();
+        const denied = matchRoute('POST', '/quarantine/released/release')!;
+        const req = new MockRequest({ method: 'POST', url: '/quarantine/released/release', auth: { type: 'user', accountId: 'other' } });
+        const res = new MockResponse();
+        await denied.handler(req as unknown as IncomingMessage, res as unknown as ServerResponse, denied.params);
+        expect(res.statusCode).toBe(403);
+        expect(clearScans).not.toHaveBeenCalled();
+        expect(releaseFromQuarantine).not.toHaveBeenCalled();
+
+        (releaseFromQuarantine as any).mockResolvedValueOnce(Buffer.from('From: sender@example.com\r\nTo: recipient@example.com\r\n\r\nBody'));
+        const outbound = matchRoute('POST', '/quarantine/outbound/release')!;
+        const own = new MockRequest({ method: 'POST', url: '/quarantine/outbound/release', auth: { type: 'user', accountId: 'acc1' } });
+        const outRes = new MockResponse();
+        await outbound.handler(own as unknown as IncomingMessage, outRes as unknown as ServerResponse, outbound.params);
+        expect(outRes.json().released).toBe(true);
+        expect(clearScans).not.toHaveBeenCalled();
     });
 
     test('Rules endpoint - Admin restricted', async () => {

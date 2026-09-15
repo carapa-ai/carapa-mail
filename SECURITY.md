@@ -102,6 +102,8 @@ CarapaMail has two independent email consumption paths. Both apply the full secu
 
 The MCP path uses a stricter AI prompt because AI agents are more vulnerable than humans to prompt injection, social engineering, and data exfiltration vectors embedded in email content.
 
+Both inbound policies treat newsletters, marketing, and unsolicited bulk mail as advisory content categories. Those categories alone pass without automatic folder moves; MCP returns a content warning with the readable body. A mixed security category (such as phishing, malware, scam, or prompt injection) still blocks according to its verdict. Explicit manual rules and attachment security gates still apply.
+
 ## Credential security
 
 | Asset | Protection | Details |

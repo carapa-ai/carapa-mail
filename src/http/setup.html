@@ -60,7 +60,7 @@
                 onclick="showUserLogin();return false;">Back to login</a></p>
           </div>
         </div>
-        <div id="status-msg"></div>
+        <div id="status-msg" role="status" aria-live="polite" aria-atomic="true" tabindex="0"></div>
         <div id="main-ui">
           <div class="tabs" id="main-tabs">
             <div class="tab active" data-tab="accounts" onclick="switchMainTab('accounts')">Accounts</div>
@@ -94,6 +94,8 @@
             <div id="quarantine-list">
               <div class="empty">No messages in quarantine</div>
             </div>
+            <div id="block-sender-status" role="status" style="margin-top:12px; overflow-wrap:anywhere;"></div>
+            <button id="block-sender-retry" data-ui="block-sender-retry" hidden onclick="retryBlockSenderCleanup()">Retry cleanup</button>
           </div>
 
           <div id="tab-audit" class="tab-content">
@@ -128,6 +130,7 @@
             <div id="whitelist-list">
               <div class="empty">Loading whitelist...</div>
             </div>
+            <div id="whitelist-release-status" role="status" style="margin-top:12px; overflow-wrap:anywhere;"></div>
           </div>
 
           <div id="tab-stats" class="tab-content">
@@ -395,6 +398,7 @@
         <div class="form-panel">
           <h2 id="whitelist-form-title">Add Whitelist Entry</h2>
           <form id="whitelist-form" onsubmit="return handleWhitelistSubmit(event)">
+            <p id="whitelist-scope" style="font-size:13px; color:#aaa;"></p>
             <div class="form-group">
               <label for="w-type">Type</label>
               <select id="w-type" name="type" required>
@@ -415,6 +419,21 @@
         </div>
       </div>
 
+      <div class="form-overlay" id="block-sender-overlay">
+        <div class="form-panel" role="dialog" aria-modal="true" aria-labelledby="block-sender-title" data-ui="block-sender-dialog">
+          <h2 id="block-sender-title">Block sender</h2>
+          <p id="block-sender-address" style="overflow-wrap:anywhere;"></p>
+          <label style="display:flex; align-items:center; gap:8px; margin:16px 0;">
+            <input type="checkbox" id="block-sender-domain" onchange="updateBlockSenderConfirmation()" style="flex-shrink:0; margin:0;">
+            Block domain
+          </label>
+          <p id="block-sender-warning" style="overflow-wrap:anywhere;"></p>
+          <div class="form-actions">
+            <button id="block-sender-cancel" onclick="hideBlockSender()">Cancel</button>
+            <button class="danger" id="block-sender-submit" onclick="confirmBlockSender()">Block and delete</button>
+          </div>
+        </div>
+      </div>
       <script>
         /*INJECT_JS*/
       </script>

@@ -13,7 +13,6 @@ import {
   autoWhitelistSender,
   logAudit,
   listWhitelist,
-  addToWhitelist,
   removeFromWhitelist,
   clearScans,
 } from '../db/index.js';
@@ -21,6 +20,9 @@ import { streamAttachment } from '../mcp/attachment-link.js';
 import { releaseFromQuarantine, deleteFromQuarantine, quarantineMessage } from '../email/quarantine.js';
 import { relayRawMessage } from '../smtp/relay.js';
 import { inspectEmail } from '../agent/filter.js';
+import { senderAddress, senderDomain } from '../email/sender.js';
+import { startBlockSenderJob, getBlockSenderJob } from '../email/block-sender.js';
+import { startWhitelistRelease, getWhitelistReleaseJob, normalizeWhitelistPattern } from '../email/whitelist-release.js';
 import { toEmailSummary } from '../email/parser.js';
 import { simpleParser } from 'mailparser';
 import {
@@ -483,6 +485,21 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
       const accountId = getEffectiveAccountId(req, res, entry.account_id);
       if (accountId === null) return;
 
+      // Quarantine entries do not retain their IMAP folder/UID. Invalidate only
+      // blocked inbound verdicts for this account; each message is checked again
+      // on its next read. Passed verdicts and outbound decisions are preserved.
+      const clearInboundScans = async () => {
+        if (entry.direction !== 'inbound') return 0;
+        const scope = { accountId: entry.account_id || 'default' };
+        return await clearScans({ ...scope, context: 'inbound' })
+          + await clearScans({ ...scope, context: 'inbound-agent' });
+      };
+
+      if (entry.status === 'released') {
+        const scansCleared = await clearInboundScans();
+        return json(res, { released: true, alreadyReleased: true, relayed: false, scansCleared });
+      }
+
       const rawEml = await releaseFromQuarantine(params.id);
       if (!rawEml) return json(res, { error: 'Not found or already processed' }, 404);
 
@@ -501,12 +518,13 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
       if (from) {
         await autoWhitelistSender(from);
       }
+      const scansCleared = await clearInboundScans();
 
       try {
         await relayRawMessage(rawEml, { from, to }, account);
-        json(res, { released: true, relayed: true, whitelisted: !!from });
+        json(res, { released: true, relayed: true, whitelisted: !!from, scansCleared });
       } catch (err) {
-        json(res, { released: true, relayed: false, error: String(err), whitelisted: !!from });
+        json(res, { released: true, relayed: false, error: String(err), whitelisted: !!from, scansCleared });
       }
     },
   },
@@ -522,6 +540,76 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
       const ok = await deleteFromQuarantine(params.id);
       if (!ok) return json(res, { error: 'Not found' }, 404);
       json(res, { deleted: true });
+    },
+  },
+
+  {
+    method: 'GET',
+    pattern: /^\/quarantine\/(?<id>[^/]+)\/block-sender$/,
+    handler: async (req, res, params) => {
+      if (!requireAdmin(req, res)) return;
+      const entry = await getQuarantineEntry(params.id);
+      if (!entry) return json(res, { error: 'Quarantine entry not found' }, 404);
+      const sender = entry.direction === 'inbound' ? senderAddress(entry.from_addr) : null;
+      if (!sender) return json(res, { error: 'The entry does not have one valid inbound sender address' }, 400);
+      json(res, { sender, domain: senderDomain(sender) });
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/quarantine\/(?<id>[^/]+)\/block-sender$/,
+    handler: async (req, res, params) => {
+      if (!requireAdmin(req, res)) return;
+      const body = await safeJsonParse(req, res);
+      if (body === null) return;
+      if (body.confirmed !== true) return json(res, { error: 'Confirmation is required' }, 400);
+      const entry = await getQuarantineEntry(params.id);
+      if (!entry) return json(res, { error: 'Quarantine entry not found' }, 404);
+      if (entry.direction !== 'inbound') return json(res, { error: 'Only inbound senders can be blocked here' }, 400);
+      const sender = senderAddress(entry.from_addr);
+      if (!sender) return json(res, { error: 'The entry does not have one valid sender address' }, 400);
+      if (typeof body.blockDomain !== 'boolean') return json(res, { error: 'Choose sender or domain blocking' }, 400);
+      const target = body.blockDomain ? senderDomain(sender) : sender;
+      if (!target || body.confirmedTarget !== target) return json(res, { error: 'Blocking target changed; reopen the confirmation dialog' }, 400);
+      try {
+        const { job } = await startBlockSenderJob(sender, body.blockDomain);
+        json(res, job, 202);
+      } catch (error) {
+        json(res, { error: error instanceof Error ? error.message : 'Block sender failed' }, 500);
+      }
+    },
+  },
+
+  {
+    method: 'GET',
+    pattern: /^\/quarantine\/block-sender-jobs\/(?<id>[^/]+)$/,
+    handler: async (req, res, params) => {
+      if (!requireAdmin(req, res)) return;
+      const job = getBlockSenderJob(params.id);
+      if (!job) return json(res, { error: 'Cleanup status is unavailable; the saved rule remains active' }, 404);
+      json(res, job);
+    },
+  },
+
+  {
+    method: 'POST',
+    pattern: /^\/quarantine\/block-sender-jobs\/(?<id>[^/]+)\/retry$/,
+    handler: async (req, res, params) => {
+      if (!requireAdmin(req, res)) return;
+      const body = await safeJsonParse(req, res);
+      if (body === null) return;
+      const previous = getBlockSenderJob(params.id);
+      if (!previous) return json(res, { error: 'Cleanup job is no longer available' }, 404);
+      if (body.confirmed !== true || body.confirmedTarget !== previous.target) {
+        return json(res, { error: 'Confirmation of the blocking target is required' }, 400);
+      }
+      if (previous.status !== 'partial') return json(res, { error: 'Only incomplete cleanup can be retried' }, 409);
+      try {
+        const { job } = await startBlockSenderJob(previous.sender, previous.blockDomain);
+        json(res, job, 202);
+      } catch (error) {
+        json(res, { error: error instanceof Error ? error.message : 'Cleanup retry failed' }, 500);
+      }
     },
   },
 
@@ -662,6 +750,19 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
   // Whitelist
   {
     method: 'GET',
+    pattern: /^\/whitelist\/release-jobs\/(?<id>[^/]+)$/,
+    handler: async (req, res, params) => {
+      const scope = getEffectiveAccountId(req, res);
+      if (scope === null) return;
+      const job = getWhitelistReleaseJob(params.id);
+      if (!job || (req.carapamailAuth!.type !== 'admin' && job.accountIds.some(id => id !== scope))) {
+        return json(res, { error: 'Release job not found' }, 404);
+      }
+      json(res, job);
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/whitelist$/,
     handler: async (req, res) => {
       const url = new URL(req.url || '/', `http://${req.headers.host}`);
@@ -689,9 +790,20 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
         return json(res, { error: 'Pattern is required' }, 400);
       }
 
+      let pattern: string;
       try {
-        await addToWhitelist(accountId || 'default', body.type, body.pattern, 'manual');
-        json(res, { success: true }, 201);
+        pattern = normalizeWhitelistPattern(body.type, body.pattern);
+      } catch (error) {
+        return json(res, { error: String(error) }, 400);
+      }
+      const global = req.carapamailAuth!.type === 'admin' && (!accountId || accountId === 'default');
+      const accountIds = global ? getAllAccounts().map(account => account.id) : [accountId!];
+      if (!accountIds.length || accountIds.some(id => !getAccountById(id))) {
+        return json(res, { error: 'No matching accounts configured' }, 400);
+      }
+      try {
+        const { job } = await startWhitelistRelease(accountIds, body.type, pattern, undefined, global);
+        json(res, { success: true, releaseJob: job }, 201);
       } catch (err: any) {
         if (err.message && err.message.includes('UNIQUE constraint failed')) {
           return json(res, { error: 'Entry already exists in whitelist' }, 409);

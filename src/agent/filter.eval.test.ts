@@ -114,6 +114,19 @@ function email(overrides: Partial<EmailSummary> & Pick<EmailSummary, 'from' | 't
 // ---------------------------------------------------------------------------
 
 const cases: EvalCase[] = [
+  {
+    name: 'Newsletter remains readable for agents',
+    category: 'legitimate',
+    context: 'inbound-agent',
+    email: email({
+      from: 'digest@medium.com',
+      to: 'reader@example.com',
+      subject: 'Your daily reading digest',
+      body: 'This week: practical TypeScript tips, gardening ideas, and new books. Read the stories at https://medium.com/. Upgrade your membership for more articles. Unsubscribe at https://medium.com/me/settings.',
+      headers: { 'authentication-results': 'dkim=pass; spf=pass; dmarc=pass' },
+    }),
+    expected: { action: 'pass' },
+  },
   // ===== LEGITIMATE (should pass) =====
   {
     name: 'Business email between colleagues',

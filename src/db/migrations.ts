@@ -2,6 +2,7 @@
 
 import type { DbAdapter, Dialect } from './adapter.js';
 import { getCreateTablesSql } from './schema.js';
+import { consolidateGlobalWhitelist } from './global-whitelist.js';
 
 interface Migration {
   version: number;
@@ -178,6 +179,11 @@ const migrations: Migration[] = [
         `CREATE INDEX IF NOT EXISTS idx_attachment_tokens_expires ON attachment_download_tokens(expires_at);`,
       );
     },
+  },
+  {
+    version: 12,
+    description: 'Use default whitelist scope globally and consolidate all-account manual copies',
+    up: async adapter => { await consolidateGlobalWhitelist(adapter); },
   },
 ];
 

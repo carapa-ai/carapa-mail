@@ -7,6 +7,8 @@ import { STORE_DIR, readSecret } from '../config.js';
 import type { QuarantineEntry, AuditEntry, FilterRule, FilterDecision } from '../types.js';
 import type { DbAdapter, Dialect } from './adapter.js';
 import { runMigrations } from './migrations.js';
+import { saveSenderBlock, purgeSenderQuarantine } from './sender-block.js';
+import { whitelistDomainCandidates } from '../email/whitelist-match.js';
 
 let adapter: DbAdapter;
 let dialect: Dialect;
@@ -167,6 +169,15 @@ export async function updateQuarantineStatus(id: string, status: 'released' | 'd
   await adapter.run('UPDATE quarantine SET status = ?, reviewed_at = ? WHERE id = ?', [status, new Date().toISOString(), id]);
 }
 
+/** Claim once before delivery so simultaneous releases cannot relay twice. */
+export async function claimQuarantineRelease(id: string, db: DbAdapter = adapter): Promise<Buffer | null> {
+  const row = await db.queryOne<{ raw_eml: Buffer }>(
+    "UPDATE quarantine SET status = 'released', reviewed_at = ? WHERE id = ? AND status = 'pending' RETURNING raw_eml",
+    [new Date().toISOString(), id],
+  );
+  return row ? Buffer.from(row.raw_eml) : null;
+}
+
 // --- Audit Log ---
 
 export async function logAudit(entry: {
@@ -210,6 +221,14 @@ export async function listRules(): Promise<FilterRule[]> {
   return adapter.query<FilterRule>('SELECT * FROM rules ORDER BY priority DESC, created_at ASC');
 }
 
+export async function blockSenderRule(sender: string, domain?: string): Promise<string> {
+  return saveSenderBlock(adapter, sender, domain);
+}
+
+export async function deleteQuarantineFromSender(sender: string, accountId: string, domain?: string): Promise<number> {
+  return purgeSenderQuarantine(adapter, sender, accountId, domain);
+}
+
 // --- Whitelist ---
 
 export async function addToWhitelist(accountId: string, type: 'email' | 'domain', pattern: string, source: 'outbound' | 'manual' = 'manual'): Promise<void> {
@@ -221,24 +240,27 @@ export async function addToWhitelist(accountId: string, type: 'email' | 'domain'
      ON CONFLICT(account_id, type, pattern) DO UPDATE SET source = EXCLUDED.source, created_at = EXCLUDED.created_at`,
     [id, accountId, type, pattern.toLowerCase(), source, now]
   );
+  if (accountId === 'default' && source === 'manual') {
+    await adapter.run("DELETE FROM whitelist WHERE account_id <> 'default' AND source = 'manual' AND type = ? AND pattern = ?", [type, pattern.toLowerCase()]);
+  }
 }
 
-export async function isWhitelisted(accountId: string, email: string): Promise<boolean> {
+export async function isWhitelisted(accountId: string, email: string, db: DbAdapter = adapter): Promise<boolean> {
   const cleanEmail = email.toLowerCase();
-  const domain = cleanEmail.split('@')[1];
+  const domains = whitelistDomainCandidates(cleanEmail);
 
   // Check for exact email match
-  const emailMatch = await adapter.queryOne<{ id: string }>(
-    "SELECT id FROM whitelist WHERE account_id = ? AND type = 'email' AND pattern = ?",
+  const emailMatch = await db.queryOne<{ id: string }>(
+    "SELECT id FROM whitelist WHERE account_id IN (?, 'default') AND type = 'email' AND pattern = ?",
     [accountId, cleanEmail]
   );
   if (emailMatch) return true;
 
   // Check for domain match
-  if (domain) {
-    const domainMatch = await adapter.queryOne<{ id: string }>(
-      "SELECT id FROM whitelist WHERE account_id = ? AND type = 'domain' AND pattern = ?",
-      [accountId, domain]
+  if (domains.length) {
+    const domainMatch = await db.queryOne<{ id: string }>(
+      `SELECT id FROM whitelist WHERE account_id IN (?, 'default') AND type = 'domain' AND pattern IN (${domains.map(() => '?').join(',')})`,
+      [accountId, ...domains]
     );
     if (domainMatch) return true;
   }
@@ -253,9 +275,9 @@ export async function removeFromWhitelist(accountId: string, type: 'email' | 'do
   );
 }
 
-export async function listWhitelist(accountId?: string): Promise<{ id: string; type: string; pattern: string; source: string; created_at: string }[]> {
+export async function listWhitelist(accountId?: string): Promise<{ id: string; account_id: string; type: string; pattern: string; source: string; created_at: string }[]> {
   if (accountId) {
-    return adapter.query('SELECT * FROM whitelist WHERE account_id = ? ORDER BY created_at DESC', [accountId]);
+    return adapter.query("SELECT * FROM whitelist WHERE account_id IN (?, 'default') ORDER BY created_at DESC", [accountId]);
   }
   return adapter.query('SELECT * FROM whitelist ORDER BY created_at DESC');
 }
