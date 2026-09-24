@@ -16,6 +16,8 @@ RUN bun install --production --frozen-lockfile
 # ── Runtime stage ─────────────────────────────────────────────────
 FROM alpine:3.23
 
+ARG APP_UID=1000
+
 LABEL org.opencontainers.image.title="carapa-mail" \
       org.opencontainers.image.description="AI-powered SMTP + IMAP proxy with security scanning" \
       org.opencontainers.image.version="0.9.0"
@@ -35,7 +37,7 @@ COPY src/ src/
 COPY prompts/ prompts/
 
 # Non-root user (UID 1000 matches host for bind-mounted dirs)
-RUN adduser -D -u 1000 appuser \
+RUN adduser -D -u "${APP_UID}" appuser \
     && mkdir -p store certs \
     && chown -R appuser:appuser store certs
 

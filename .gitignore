@@ -3,6 +3,7 @@ dist/
 store/
 .env
 .env.docker
+docker-compose.override.local.yml
 *.db
 *.db-journal
 
