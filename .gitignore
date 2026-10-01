@@ -13,3 +13,4 @@ ipc/
 push.sh
 certs/
 .gitnexus
+AGENTS.override.md

@@ -16,6 +16,8 @@ import {
   HTTP_PORT,
   AI_FEATURES_ENABLED,
   ANTHROPIC_BASE_URL,
+  AI_FILTER_BACKEND,
+  JEV_URL,
 } from './config.js';
 
 import { logger } from './logger.js';
@@ -54,7 +56,12 @@ if (accounts.length === 0) {
   logger.info('system', `Accounts: ${accounts.length} (${accounts.map(a => a.id).join(', ')})`);
 }
 
-if (AI_FEATURES_ENABLED) {
+if (AI_FEATURES_ENABLED && AI_FILTER_BACKEND === 'jev') {
+  logger.info('system', `AI features: ENABLED (JEV @ ${JEV_URL || 'JEV_URL unset'}) — testing connection...`);
+  const test = await checkModelConnection();
+  if (test.ok) logger.info('system', 'AI connection: SUCCESS');
+  else logger.error('system', `AI connection: FAILED — ${test.message}`);
+} else if (AI_FEATURES_ENABLED) {
   const hasLocalBackend = ANTHROPIC_BASE_URL.includes('localhost') || ANTHROPIC_BASE_URL.includes('127.0.0.1');
   if (!ANTHROPIC_AUTH_TOKEN && !hasLocalBackend) {
     logger.error('system', 'AI_FEATURES_ENABLED is true, but no model configuration found!');

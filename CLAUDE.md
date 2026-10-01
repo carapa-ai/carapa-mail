@@ -47,6 +47,16 @@ The logic defines 3 distinct AI filtering contexts, each with its own system pro
 
 *(Accounts can also override these defaults with their own custom system prompts.)*
 
+## Optional JEV filter backend
+
+`AI_FILTER_BACKEND=jev` (default `anthropic`) swaps the Anthropic LLM filter for a self-hosted JEV protocol server (`src/agent/jev-filter.ts`) — locally [Laya](https://github.com/NandhaKishorM/laya), the implementation of the protocol: one `POST ${JEV_URL}/v1/systemone` per chunk answers fixed `noul` threat questions plus an `action` choice — no token cost, no JSON parsing.
+
+- Env: `JEV_URL` (required, e.g. `http://api-relay:8080/laya`), `JEV_API_KEY` (optional bearer), `JEV_MODEL` (`auto`|`english`|`multilingual`…), `JEV_CATEGORY_THRESHOLD` (0.5), `JEV_REJECT_THRESHOLD` (0.85), `JEV_CHUNK_TOKENS` (350).
+- Mapping: noul p ≥ category threshold → category; threat p ≥ reject threshold → floor `reject`, ≥ category threshold → floor `quarantine`; reason is a synthesized template. `spam`/bulk never triggers the floor (content policy still applies).
+- The LLM header-audit pass is skipped (signals are already deterministic in `buildMeta()`); `move_to` is not produced.
+- Limitation: per-account custom prompts are ignored (one-time warning). Health (`checkModelConnection`) probes `GET ${JEV_URL}/health`.
+- Evals: `TEST_LLM=true AI_FILTER_BACKEND=jev JEV_URL=… bun test src/agent/filter.eval.test.ts`.
+
 ## Database Details
 
 The application abstracts DB interactions (mutations in `src/db/index.ts`) through `DbAdapter`.

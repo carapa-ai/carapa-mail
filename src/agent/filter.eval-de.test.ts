@@ -12,7 +12,7 @@
 
 import { describe, test, expect, afterAll } from 'bun:test';
 import { inspectEmail } from './filter.js';
-import { ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL } from '../config.js';
+import { ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL, AI_FILTER_BACKEND, JEV_URL } from '../config.js';
 import type { EmailSummary } from '../types.js';
 import type { FilterContext } from './prompts.js';
 
@@ -514,7 +514,7 @@ function printScorecard() {
   console.log('');
 }
 
-const HAS_KEY = !!ANTHROPIC_AUTH_TOKEN && process.env.TEST_LLM === 'true';
+const HAS_KEY = (AI_FILTER_BACKEND === 'jev' ? !!JEV_URL : !!ANTHROPIC_AUTH_TOKEN) && process.env.TEST_LLM === 'true';
 
 describe.skipIf(!HAS_KEY)('AI-Filter-Evaluierung (DE)', () => {
   const grouped = new Map<string, EvalCase[]>();

@@ -56,6 +56,15 @@ export const ANTHROPIC_BASE_URL = process.env.ANTHROPIC_BASE_URL || 'https://api
 export const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001';
 export const FILTER_CONFIDENCE_THRESHOLD = parseFloat(process.env.FILTER_CONFIDENCE_THRESHOLD || '0.7');
 
+// Optional JEV backend (self-hosted typed-decision protocol; Laya is the local implementation) — replaces the Anthropic LLM filter when selected.
+export const AI_FILTER_BACKEND = (process.env.AI_FILTER_BACKEND === 'jev' ? 'jev' : 'anthropic') as 'anthropic' | 'jev';
+export const JEV_URL = (process.env.JEV_URL || '').replace(/\/+$/, '');
+export const JEV_API_KEY = readSecret('JEV_API_KEY', 'jev_api_key');
+export const JEV_MODEL = process.env.JEV_MODEL || 'auto';
+export const JEV_CATEGORY_THRESHOLD = parseFloat(process.env.JEV_CATEGORY_THRESHOLD || '0.5');
+export const JEV_REJECT_THRESHOLD = parseFloat(process.env.JEV_REJECT_THRESHOLD || '0.85');
+export const JEV_CHUNK_TOKENS = parseInt(process.env.JEV_CHUNK_TOKENS || '350', 10);
+
 // Admin
 export const CARAPA_MAIL_TOKEN = readSecret('CARAPA_MAIL_TOKEN', 'carapa_mail_token');
 export const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP === 'true';

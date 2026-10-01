@@ -10,6 +10,8 @@ import { scanDlp } from '../email/dlp-scanner.js';
 import { redact } from '../email/redactor.js';
 import { logger } from '../logger.js';
 import { applyInboundPolicy } from './inbound-policy.js';
+import { jevDecide, checkJevConnection, warnCustomPromptsIgnored, type JevContext } from './jev-filter.js';
+import { getAccountById } from '../accounts.js';
 
 let client: Anthropic | null = null;
 
@@ -176,18 +178,27 @@ async function analyzeHeaders(email: EmailSummary, accountId?: string): Promise<
 function buildMeta(email: EmailSummary, headerReport?: HeaderAnalysisReport | null): string {
   const redactedSubject = redact(email.subject);
 
+  // Raw header dumps (SPF/DKIM strings) confuse the JEV/Laya model and trigger false
+  // threats; the deterministic scanAuthenticity() section below carries the same signal
+  // in structured form, so the raw dump is only sent to the Anthropic backend.
+  const headerEntries =
+    config.AI_FILTER_BACKEND !== 'jev'
+      ? Object.entries(email.headers)
+          .filter(([k]) => k !== 'received') // Exclude raw Received chains from the main prompt to save tokens
+          .slice(0, 15)
+          .map(([k, v]) => `  ${k}: ${v}`)
+      : [];
+
   const parts = [
     `Direction: ${email.direction}`,
     `From: ${email.from}`,
     `To: ${email.to}`,
     `Subject: ${redactedSubject}`,
-    '',
-    'Headers (Audit-relevant):',
-    ...Object.entries(email.headers)
-      .filter(([k]) => k !== 'received') // Exclude raw Received chains from the main prompt to save tokens
-      .slice(0, 15)
-      .map(([k, v]) => `  ${k}: ${v}`),
   ];
+
+  if (headerEntries.length > 0) {
+    parts.push('', 'Headers (Audit-relevant):', ...headerEntries);
+  }
 
   if (headerReport) {
     parts.push('', '--- TECHNICAL HEADER AUDIT REPORT ---');
@@ -262,7 +273,13 @@ function buildMeta(email: EmailSummary, headerReport?: HeaderAnalysisReport | nu
   return parts.join('\n');
 }
 
-function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport | null): string {
+function bodyLabel(prefix: string, note: string): string {
+  // JEV (Laya) over-reacts to the word "redacted" in the prompt, so the JEV backend
+  // uses a neutral label; the redaction itself still happens in redact().
+  return prefix + (note ? ` (${note})` : '') + ':';
+}
+
+function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, note = 'redacted'): string {
   const meta = buildMeta(email, headerReport);
   // When chunking is disabled, truncate body to 2000 chars as before
   const bodyLimit = config.AGENT_CHUNK_TOKENS > 0 ? email.body.length : 2000;
@@ -271,7 +288,7 @@ function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport |
   const parts = [
     meta,
     '',
-    bodyLimit < email.body.length ? 'Body (truncated, redacted):' : 'Body (redacted):',
+    bodyLabel(bodyLimit < email.body.length ? 'Body (truncated)' : 'Body', note),
     redactedBody,
   ];
 
@@ -283,23 +300,23 @@ function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport |
  * Each chunk includes the metadata header + a portion of the body.
  * Returns a single-element array when chunking is unnecessary.
  */
-function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisReport | null): string[] {
-  if (config.AGENT_CHUNK_TOKENS <= 0) {
-    return [buildSummary(email, headerReport)];
+function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, chunkTokens: number = config.AGENT_CHUNK_TOKENS, note = 'redacted'): string[] {
+  if (chunkTokens <= 0) {
+    return [buildSummary(email, headerReport, note)];
   }
 
   const meta = buildMeta(email, headerReport);
   const charsPerToken = 3.5;
   // Body budget = total token limit expressed in chars.
   // Meta is always prepended to every chunk for context but doesn't reduce the body slice size.
-  const bodyBudget = config.AGENT_CHUNK_TOKENS * charsPerToken;
+  const bodyBudget = chunkTokens * charsPerToken;
 
   const redactedBody = redact(email.body);
 
   if (redactedBody.length <= bodyBudget) {
     // Entire body fits in one chunk
     logger.info('filter', `Email fits in 1 chunk (AGENT_CHUNK_TOKENS=${config.AGENT_CHUNK_TOKENS}, body=${redactedBody.length} chars)`);
-    return [meta + '\n\nBody (redacted):\n' + redactedBody];
+    return [meta + '\n\n' + bodyLabel('Body', note) + '\n' + redactedBody];
   }
 
   // Split body into chunks with 10% overlap for context continuity at boundaries.
@@ -333,7 +350,7 @@ function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisRepor
     const chunkNum = chunks.length + 1;
     chunks.push(
       meta +
-      `\n\nBody chunk ${chunkNum}/${totalChunks} (redacted):\n` +
+      `\n\n${bodyLabel(`Body chunk ${chunkNum}/${totalChunks}`, note)}\n` +
       slice,
     );
 
@@ -405,6 +422,7 @@ const PASSTHROUGH: FilterDecision = {
 
 /** Verify connection to the model. */
 export async function checkModelConnection(): Promise<{ ok: boolean; message: string }> {
+  if (config.AI_FILTER_BACKEND === 'jev') return checkJevConnection();
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000); // 5s timeout for healthcheck
@@ -504,7 +522,13 @@ export async function inspectEmail(email: EmailSummary, contextOverride?: Filter
     return PASSTHROUGH;
   }
 
-  if (!config.ANTHROPIC_AUTH_TOKEN && !config.ANTHROPIC_BASE_URL.includes('localhost')) {
+  const useJev = config.AI_FILTER_BACKEND === 'jev';
+  if (useJev && !config.JEV_URL) {
+    if (!config.AUTO_QUARANTINE) return PASSTHROUGH;
+    return { action: 'quarantine', reason: 'JEV_URL not configured', confidence: 0, categories: [] };
+  }
+
+  if (!useJev && !config.ANTHROPIC_AUTH_TOKEN && !config.ANTHROPIC_BASE_URL.includes('localhost')) {
     if (!config.AUTO_QUARANTINE) return PASSTHROUGH;
     return { action: 'quarantine', reason: 'No API key configured', confidence: 0, categories: [] };
   }
@@ -512,12 +536,17 @@ export async function inspectEmail(email: EmailSummary, contextOverride?: Filter
   const filterContext: FilterContext = contextOverride ?? email.direction;
 
   // 1. Header Analysis pass (inbound only, if not already bypassed by rules/whitelist)
+  // Skipped on the JEV backend: its signals are already deterministic in buildMeta().
   let headerReport: HeaderAnalysisReport | null = null;
-  if (config.HEADER_ANALYSIS_ENABLED && filterContext === 'inbound' && Object.keys(email.headers).length > 0) {
+  if (useJev && accountId) {
+    const acc = getAccountById(accountId);
+    if (acc && (acc.customInboundPrompt || acc.customOutboundPrompt || acc.customAgentPrompt)) warnCustomPromptsIgnored();
+  }
+  if (!useJev && config.HEADER_ANALYSIS_ENABLED && filterContext === 'inbound' && Object.keys(email.headers).length > 0) {
     headerReport = await analyzeHeaders(email, accountId);
   }
 
-  const chunks = splitIntoChunks(email, headerReport);
+  const chunks = splitIntoChunks(email, headerReport, useJev ? config.JEV_CHUNK_TOKENS : config.AGENT_CHUNK_TOKENS, useJev ? '' : 'redacted');
 
   try {
     // Analyze all chunks (sequentially to respect rate limits)
@@ -525,7 +554,10 @@ export async function inspectEmail(email: EmailSummary, contextOverride?: Filter
     for (const chunk of chunks) {
       // Normalize each chunk before early rejection so a newsletter-only verdict
       // cannot prevent later chunks from being checked for actual threats.
-      const decision = applyInboundPolicy(await analyzeChunk(chunk, filterContext, accountId), filterContext);
+      const raw = useJev
+        ? await enqueue(() => jevDecide(chunk, filterContext as JevContext))
+        : await analyzeChunk(chunk, filterContext, accountId);
+      const decision = applyInboundPolicy(raw, filterContext);
       decisions.push(decision);
 
       // Early exit: if any chunk triggers reject, no need to continue
