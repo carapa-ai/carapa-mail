@@ -25,6 +25,14 @@ interface JevQuestion {
 }
 export type JevQuestionSet = Record<string, JevQuestion>;
 
+/**
+ * Appended to every question when the body contains [link N] placeholders, so the model
+ * does not read the placeholders as hidden or stripped content. Probed to be neutral for
+ * Laya (avoid wording like "trusted"/"redacted", which makes it over-fire).
+ */
+const LINK_NOTE =
+  ' URLs in this email appear as [link N] placeholders and are listed after the body; they were checked separately.';
+
 interface JevAnswer {
   noul?: number;
   choice?: string;
@@ -59,7 +67,7 @@ const THREAT_CATEGORIES: Record<JevContext, string[]> = {
 /** Question id → category name reported in FilterDecision.categories. */
 const CATEGORY_ALIAS: Record<string, string> = { unsolicited_bulk: 'spam' };
 
-export function buildJevQuestions(context: JevContext): JevQuestionSet {
+function rawJevQuestions(context: JevContext): JevQuestionSet {
   if (context === 'outbound') {
     return {
       credential_leak: noul('Does the email in `body` contain passwords, API keys, tokens or other credentials?', 'leaks credentials or secrets'),
@@ -86,9 +94,19 @@ export function buildJevQuestions(context: JevContext): JevQuestionSet {
   return q;
 }
 
+/** Build the question set; when `explainLinks` is set, every question explains the [link N] placeholders. */
+export function buildJevQuestions(context: JevContext, explainLinks = false): JevQuestionSet {
+  const questions = rawJevQuestions(context);
+  if (!explainLinks) return questions;
+  for (const id of Object.keys(questions)) {
+    questions[id] = { ...questions[id], instructions: questions[id].instructions + LINK_NOTE };
+  }
+  return questions;
+}
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-/** POST /v1/systemone with timeout, optional bearer auth and one retry on 503. */
+/** POST JEV_ENDPOINT (default /v1/systemone) with timeout, optional bearer auth and one retry on 503. */
 export async function jevSystemOne(state: string, questions: JevQuestionSet): Promise<JevResponse> {
   const body: Record<string, unknown> = { state: { body: state }, questions };
   if (config.JEV_MODEL && config.JEV_MODEL !== 'auto') body.model = config.JEV_MODEL;
@@ -100,7 +118,7 @@ export async function jevSystemOne(state: string, questions: JevQuestionSet): Pr
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), config.FILTER_TIMEOUT);
     try {
-      const res = await fetch(`${config.JEV_URL}/v1/systemone`, {
+      const res = await fetch(`${config.JEV_URL}${config.JEV_ENDPOINT ?? '/v1/systemone'}`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -113,7 +131,8 @@ export async function jevSystemOne(state: string, questions: JevQuestionSet): Pr
       }
       if (!res.ok) {
         const detail = (await res.text().catch(() => '')).slice(0, 200);
-        throw new Error(`JEV request failed: HTTP ${res.status} ${detail}`);
+        const hint = res.status === 422 && /"model"/.test(detail) ? ' — this server requires a model: set JEV_MODEL (e.g. jev-latest)' : '';
+        throw new Error(`JEV request failed: HTTP ${res.status} ${detail}${hint}`);
       }
       return (await res.json()) as JevResponse;
     } finally {
@@ -173,28 +192,17 @@ export function jevToDecision(resp: JevResponse, context: JevContext): FilterDec
 
 /** Classify one chunk of summary text with the JEV backend. */
 export async function jevDecide(stateText: string, context: JevContext): Promise<FilterDecision> {
-  const resp = await jevSystemOne(stateText, buildJevQuestions(context));
+  // Explain the link placeholders only when the chunk actually contains them.
+  const explainLinks = stateText.includes('[link ');
+  const resp = await jevSystemOne(stateText, buildJevQuestions(context, explainLinks));
   return jevToDecision(resp, context);
 }
 
-/** Probe GET ${JEV_URL}/health. */
+/** Config-only check (no network probe). */
 export async function checkJevConnection(): Promise<{ ok: boolean; message: string }> {
+  // No network probe: hosted JEV has no health endpoint, and each request is billed.
   if (!config.JEV_URL) return { ok: false, message: 'JEV_URL is not set' };
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
-  try {
-    const headers: Record<string, string> = {};
-    if (config.JEV_API_KEY) headers.authorization = `Bearer ${config.JEV_API_KEY}`;
-    const res = await fetch(`${config.JEV_URL}/health`, { headers, signal: controller.signal });
-    if (!res.ok) return { ok: false, message: `JEV health: HTTP ${res.status}` };
-    const j: any = await res.json().catch(() => ({}));
-    if (j.status && j.status !== 'ok') return { ok: false, message: `JEV status: ${j.status}` };
-    return { ok: true, message: `JEV connection successful (device=${j.device ?? 'unknown'})` };
-  } catch (err: any) {
-    return { ok: false, message: err.message };
-  } finally {
-    clearTimeout(timeout);
-  }
+  return { ok: true, message: `JEV configured (${config.JEV_URL}), no health probe` };
 }
 
 let warnedCustomPrompts = false;

@@ -61,6 +61,10 @@ export const AI_FILTER_BACKEND = (process.env.AI_FILTER_BACKEND === 'jev' ? 'jev
 export const JEV_URL = (process.env.JEV_URL || '').replace(/\/+$/, '');
 export const JEV_API_KEY = readSecret('JEV_API_KEY', 'jev_api_key');
 export const JEV_MODEL = process.env.JEV_MODEL || 'auto';
+/** Path appended to JEV_URL for decisions (Laya and the official TypeSafe API: /v1/systemone). */
+export const JEV_ENDPOINT = process.env.JEV_ENDPOINT || '/v1/systemone';
+/** Redact PII/secrets before sending to JEV (default true — safe for cloud/relayed servers; set false only for a truly local one). */
+export const JEV_REDACT_PII = process.env.JEV_REDACT_PII !== 'false';
 export const JEV_CATEGORY_THRESHOLD = parseFloat(process.env.JEV_CATEGORY_THRESHOLD || '0.5');
 export const JEV_REJECT_THRESHOLD = parseFloat(process.env.JEV_REJECT_THRESHOLD || '0.85');
 export const JEV_CHUNK_TOKENS = parseInt(process.env.JEV_CHUNK_TOKENS || '350', 10);
@@ -99,6 +103,8 @@ export const STORE_DIR = path.resolve(PROJECT_ROOT, 'store');
 
 // Agent call timeout (ms)
 export const FILTER_TIMEOUT = parseInt(process.env.FILTER_TIMEOUT || '30000', 10);
+/** Extended thinking for the Anthropic-style filter call: auto (disabled on anthropic.com only) | disabled (always send thinking:disabled) | default (never send). */
+export const FILTER_THINKING = process.env.FILTER_THINKING || 'auto';
 
 // Max parallel AI requests (1 = serial queue, safe for local models; higher for Anthropic API)
 export const MAX_PARALLEL_AI_CALLS = parseInt(process.env.MAX_PARALLEL_AI_CALLS || '1', 10);

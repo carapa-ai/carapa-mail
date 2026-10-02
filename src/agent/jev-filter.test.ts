@@ -108,11 +108,11 @@ describe('transport', () => {
     await expect(jevDecide('x', 'inbound')).rejects.toThrow();
   });
 
-  test('health check', async () => {
-    globalThis.fetch = mock(async () => json({ status: 'ok', device: 'cpu' })) as any;
+  test('connection check is config-only (no network probe)', async () => {
+    const fetchMock = mock(async () => json({}, 500));
+    globalThis.fetch = fetchMock as any;
     expect((await checkJevConnection()).ok).toBe(true);
-    globalThis.fetch = mock(async () => json({}, 500)) as any;
-    expect((await checkJevConnection()).ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

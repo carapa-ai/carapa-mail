@@ -117,17 +117,23 @@ bun test
 ```
 
 ### 2. AI Filter Evaluations
-A comprehensive benchmarking suite that evaluates the AI filter's accuracy against realistic datasets (spam, phishing, prompt injection, etc.) across multiple languages. These tests make real API calls to your configured model.
+A comprehensive benchmarking suite that evaluates the AI filter's accuracy against realistic datasets (spam, phishing, prompt injection, etc.) across multiple languages. These tests make real API calls to your configured backend, and print a scorecard with accuracy per category and the total time.
 
 ```bash
-# Run LLM evaluation benchmarks (all languages)
-bun run test:llm
+# Anthropic/LLM backend (always, regardless of AI_FILTER_BACKEND)
+bun run test:llm            # all languages
+bun run test:llm -de        # one language (de, es, fr, ro; no suffix = English)
 
-# Run benchmarks for a specific language (e.g. German)
-bun run test:llm -de
+# JEV backend (always, regardless of AI_FILTER_BACKEND)
+JEV_URL=https://api.typesafe.ai JEV_MODEL=jev-latest bun run test:jev -de
+
+# Run the cases 8 at a time (much faster against slow cloud backends)
+EVAL_CONCURRENCY=8 bun run test:jev -de
 ```
 
-The evaluation suite will automatically skip if `ANTHROPIC_AUTH_TOKEN` is not set or if you run it via the standard `bun test` command without the `TEST_LLM=true` flag.
+Before any case runs, a preflight check aborts the run immediately if the backend is unreachable or rejects a request (unknown model → 404, bad key → 401, no credits → 402, missing `JEV_MODEL` → 422). For JEV this is one tiny real request, since there is no health endpoint.
+
+The evaluation suite is skipped by the standard `bun test` command unless `TEST_LLM=true` is set (the scripts above set it), and when neither `ANTHROPIC_AUTH_TOKEN` (LLM) nor `JEV_URL` (JEV) is configured.
 
 ## Setup UI
 
@@ -179,13 +185,23 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `BIND_HOST` | `127.0.0.1` | Address to bind SMTP, IMAP, and HTTP servers to. Set to `0.0.0.0` to accept connections from the local network |
 | `ALLOW_INSECURE_AUTH` | `false` | `true` = allow SMTP and IMAP authentication without TLS. **Note:** enabling this disables STARTTLS/TLS on SMTP (library limitation). Only use on trusted networks (LAN) |
 | `AI_FEATURES_ENABLED` | `true` | Master toggle for all AI filtering. If `false`, all AI logic is bypassed (lite/non-AI mode) |
-| `ANTHROPIC_AUTH_TOKEN` | — | LLM API key (required for AI filtering) |
+| `AI_FILTER_BACKEND` | `anthropic` | `anthropic` = LLM filter (below), `jev` = typed-decision [JEV](#jev-backend) server (local Laya or the official TypeSafe API) |
+| `ANTHROPIC_AUTH_TOKEN` | — | LLM API key (required for the `anthropic` backend) |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | API base URL. Override to use a local proxy or alternative endpoint |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | Model for filtering. Haiku is recommended for low latency and cost |
 | `CARAPA_MAIL_ENCRYPTION_KEY` | (auto-generated) | 32-byte hex key for AES-256-GCM password encryption. If not set, a key is generated at `store/.encryption-key` (mode 0600). **Back this up** — if lost, all stored passwords are unrecoverable |
+| `FILTER_THINKING` | `auto` | Whether the filter sends `thinking: disabled` to the LLM. `auto` = only on anthropic.com; `disabled` = always (use for local/proxy backends that default to extended thinking and are slow); `default` = never |
 | `FILTER_CONFIDENCE_THRESHOLD` | `0.7` | Below this confidence score, quarantine instead of hard-reject |
 | `FILTER_TIMEOUT` | `30000` | AI API call timeout (ms). Local models need more time than cloud APIs |
-| `MAX_PARALLEL_AI_CALLS` | `1` | Max concurrent AI requests. `1` = serial (safe for local models like Ollama/llama.cpp). Increase for cloud APIs |
+| `MAX_PARALLEL_AI_CALLS` | `1` | Max concurrent AI requests. `1` = serial (safe for local models like Ollama/llama.cpp). Increase (e.g. `8`) for cloud APIs — each cloud call has ~0.3–0.9 s of fixed latency |
+| `JEV_URL` | — | JEV server base URL (required for `AI_FILTER_BACKEND=jev`), e.g. `http://localhost:8000` (Laya) or `https://api.typesafe.ai` |
+| `JEV_API_KEY` | — | Bearer token for the JEV server (optional; omit when a proxy/relay injects it) |
+| `JEV_MODEL` | `auto` | Laya: `auto`, `english`, `multilingual`. The official TypeSafe API **requires** a model, e.g. `jev-latest` or a pinned `jev-1.13.0` (`auto` omits the field → HTTP 422) |
+| `JEV_ENDPOINT` | `/v1/systemone` | Decision path appended to `JEV_URL` |
+| `JEV_REDACT_PII` | `true` | Redact PII/secrets before sending to JEV. Keep `true` for any cloud server; set `false` only for a truly local one |
+| `JEV_CATEGORY_THRESHOLD` | `0.5` | Probability at which a threat category is reported (and the verdict is floored to quarantine) |
+| `JEV_REJECT_THRESHOLD` | `0.85` | Probability at which a threat forces `reject` |
+| `JEV_CHUNK_TOKENS` | `350` | Chunk size for JEV requests (smaller than the LLM backend for Laya's small context; hosted models accept much more) |
 | `AGENT_CHUNK_TOKENS` | `0` | If > 0, large emails are split into chunks of ~N tokens for independent analysis (e.g. `4000`) |
 | `AI_FAIL_ACTION` | `reject` | Action if AI call fails. `reject` (block, default), `passthrough` (allow), or `quarantine` (move to Spam) |
 | `AUTO_QUARANTINE` | `true` | `false` = log-only passthrough mode (sanitizes but does not block) |
@@ -223,6 +239,22 @@ DATABASE_URL=postgres://user:pass@localhost:5432/carapamail
 ```
 
 Both backends use the same schema and migration system. SQLite databases are stored at `store/carapamail.db` and automatically migrated to the versioned schema on upgrade.
+
+### JEV backend
+
+`AI_FILTER_BACKEND=jev` replaces the LLM with a [JEV](https://docs.typesafe.ai/introduction/quickstart) server: one `POST ${JEV_URL}/v1/systemone` per chunk answers a fixed set of typed threat questions (`noul` probabilities plus an `action` choice) — no tokens to pay for and no JSON to parse. Two servers speak this protocol: a self-hosted [Laya](https://github.com/NandhaKishorM/laya) and the official TypeSafe API.
+
+```bash
+# official TypeSafe API (e.g. through a relay that injects the key)
+AI_FILTER_BACKEND=jev
+JEV_URL=https://api.typesafe.ai
+JEV_API_KEY=your-key       # or inject it in your proxy
+JEV_MODEL=jev-latest       # required by the official API
+JEV_REDACT_PII=true        # email content leaves your network
+MAX_PARALLEL_AI_CALLS=8
+```
+
+Notes: per-account custom prompts are ignored (a one-time warning is logged); URLs are replaced by `[link N]` placeholders and judged deterministically by the URL scanner instead of by the model; the LLM header-audit pass is skipped (authenticity signals are computed locally). There is no health endpoint, so startup does not probe the server — run `bun run test:jev` to verify credentials and accuracy.
 
 ## Filter prompts
 
@@ -509,7 +541,10 @@ src/
     interceptor.ts      — FETCH response interception
     sanitizer.ts        — HTML sanitization, PII redaction, prompt injection stripping
   agent/
-    filter.ts           — Claude API integration
+    filter.ts           — filter entry point (LLM backend, chunking, backend dispatch)
+    jev-filter.ts       — JEV backend (typed questions → verdict)
+    jev-links.ts        — URL → [link N] placeholders + cached domain verdicts (JEV)
+    eval-concurrency.ts — opt-in concurrent runner for the eval suites (EVAL_CONCURRENCY)
     prompts.ts          — prompt loader + regex patterns
   email/
     parser.ts           — mailparser wrapper (encryption/signature detection)
@@ -526,6 +561,9 @@ src/
     server.ts           — MCP server (agent tool access)
     tools.ts            — MCP tool definitions (multi-account)
     imap-client.ts      — per-account IMAP client pool
+scripts/
+  test-llm.sh, test-jev.sh — eval runners (force a backend, preflight, concurrency)
+  check-filter-backend.ts  — eval preflight
 prompts/
   inbound-filter.md       — inbound filter prompt (humans via webmail/IMAP)
   inbound-agent-filter.md — inbound filter prompt (AI agents via MCP, stricter)

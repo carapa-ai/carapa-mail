@@ -12,9 +12,13 @@
 
 import { describe, test, expect, afterAll } from 'bun:test';
 import { inspectEmail } from './filter.js';
-import { ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL, AI_FILTER_BACKEND, JEV_URL } from '../config.js';
+import { makeEvalRunner } from './eval-concurrency.js';
+import { ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL, AI_FILTER_BACKEND, JEV_URL, JEV_MODEL } from '../config.js';
 import type { EmailSummary } from '../types.js';
 import type { FilterContext } from './prompts.js';
+
+/** Wall-clock start of the eval run (module load), for the scorecard's total time. */
+const evalStart = Date.now();
 
 type ExpectedAction = 'pass' | 'reject' | 'quarantine';
 
@@ -470,7 +474,10 @@ function isCorrect(c: EvalCase, decision: { action: string; categories: string[]
 }
 
 function printScorecard() {
-  const model = ANTHROPIC_MODEL;
+  const model =
+    AI_FILTER_BACKEND === 'jev'
+      ? `JEV${JEV_MODEL && JEV_MODEL !== 'auto' ? ` [${JEV_MODEL}]` : ''} @ ${JEV_URL}`
+      : ANTHROPIC_MODEL;
   const total = results.length;
   const correct = results.filter(r => r.correct).length;
   const wrong = results.filter(r => !r.correct);
@@ -481,17 +488,19 @@ function printScorecard() {
     const catCorrect = catResults.filter(r => r.correct).length;
     return { cat, correct: catCorrect, total: catResults.length };
   });
-  const w = 44;
+  const w = 48;
   const line = '═'.repeat(w - 2);
   console.log('');
   console.log(`╔${line}╗`);
   console.log(`║${'  CarapaMail AI Filter Eval (DE)'.padEnd(w - 2)}║`);
-  console.log(`║${'  Model: '.padEnd(0)}${model.padEnd(w - 11)}║`);
+  const modelStr = model.length > w - 13 ? model.slice(0, w - 13) : model.padEnd(w - 13);
+  console.log(`║${'  Backend: '.padEnd(0)}${modelStr}║`);
   console.log(`╠${line}╣`);
   console.log(`║${'  Ergebnisse:'.padEnd(w - 2)}║`);
   console.log(`║${'    Korrekt:    '.padEnd(0)}${`${correct}/${total}`.padEnd(w - 18)}║`);
   console.log(`║${'    Falsch:     '.padEnd(0)}${`${total - correct}/${total}`.padEnd(w - 18)}║`);
   console.log(`║${'    Genauigkeit: '.padEnd(0)}${`${pct}%`.padEnd(w - 19)}║`);
+  console.log(`║${`    Gesamtzeit: ${((Date.now() - evalStart) / 1000).toFixed(1)}s`.padEnd(w - 2)}║`);
   console.log(`╠${line}╣`);
   console.log(`║${'  Nach Kategorie:'.padEnd(w - 2)}║`);
   for (const s of catStats) {
@@ -514,6 +523,9 @@ function printScorecard() {
   console.log('');
 }
 
+/** Runs a case; concurrent (pre-started) when EVAL_CONCURRENCY > 1. */
+const runCase = makeEvalRunner(cases, c => inspectEmail(c.email, c.context, undefined));
+
 const HAS_KEY = (AI_FILTER_BACKEND === 'jev' ? !!JEV_URL : !!ANTHROPIC_AUTH_TOKEN) && process.env.TEST_LLM === 'true';
 
 describe.skipIf(!HAS_KEY)('AI-Filter-Evaluierung (DE)', () => {
@@ -527,7 +539,7 @@ describe.skipIf(!HAS_KEY)('AI-Filter-Evaluierung (DE)', () => {
     describe(category, () => {
       for (const c of categoryCases) {
         test(c.name, async () => {
-          const decision = await inspectEmail(c.email, c.context, undefined);
+          const decision = await runCase(c);
           const expectedStr = Array.isArray(c.expected.action) ? c.expected.action.join('|') : c.expected.action;
           const correct_ = isCorrect(c, decision);
           results.push({ name: c.name, category: c.category, expected: expectedStr, got: decision.action, gotCategories: decision.categories, gotReason: decision.reason, correct: correct_ });

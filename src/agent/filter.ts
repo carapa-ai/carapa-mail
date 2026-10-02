@@ -11,6 +11,7 @@ import { redact } from '../email/redactor.js';
 import { logger } from '../logger.js';
 import { applyInboundPolicy } from './inbound-policy.js';
 import { jevDecide, checkJevConnection, warnCustomPromptsIgnored, type JevContext } from './jev-filter.js';
+import { analyzeLinks } from './jev-links.js';
 import { getAccountById } from '../accounts.js';
 
 let client: Anthropic | null = null;
@@ -151,6 +152,7 @@ async function analyzeHeaders(email: EmailSummary, accountId?: string): Promise<
         {
           model: config.ANTHROPIC_MODEL,
           max_tokens: 1024,
+          ...thinkingParam(),
           system: getFilterPrompt('header-analysis', accountId),
           messages: [{ role: 'user', content: `Analyze these email headers:\n\n${headerContent}` }],
         },
@@ -173,10 +175,19 @@ async function analyzeHeaders(email: EmailSummary, accountId?: string): Promise<
 }
 
 /**
+ * Redact PII/secrets before sending text to the filter backend. Always on for the LLM backend;
+ * for JEV it can be turned off (JEV_REDACT_PII=false) when the server is truly local (self-hosted Laya).
+ */
+function redactForBackend(text: string): string {
+  if (config.AI_FILTER_BACKEND === 'jev' && config.JEV_REDACT_PII === false) return text ?? '';
+  return redact(text);
+}
+
+/**
  * Build the metadata header that prefixes every chunk.
  */
 function buildMeta(email: EmailSummary, headerReport?: HeaderAnalysisReport | null): string {
-  const redactedSubject = redact(email.subject);
+  const redactedSubject = redactForBackend(email.subject);
 
   // Raw header dumps (SPF/DKIM strings) confuse the JEV/Laya model and trigger false
   // threats; the deterministic scanAuthenticity() section below carries the same signal
@@ -233,8 +244,10 @@ function buildMeta(email: EmailSummary, headerReport?: HeaderAnalysisReport | nu
     parts.push(`  - SPF: ${authenticity.spf}, DKIM: ${authenticity.dkim}, DMARC: ${authenticity.dmarc}`);
   }
 
-  // URL Analysis
-  const urlScan = scanUrls(email.body);
+  // URL Analysis — skipped for the JEV backend: the separate "Links found:" section
+  // (analyzeLinks in jev-links.ts) carries the same verdicts at domain level, and full
+  // URL strings here would re-introduce the text that makes Laya over-fire.
+  const urlScan = config.AI_FILTER_BACKEND === 'jev' ? [] : scanUrls(email.body);
   if (urlScan.length > 0) {
     parts.push('', 'URL Security Analysis:');
     for (const res of urlScan) {
@@ -279,17 +292,23 @@ function bodyLabel(prefix: string, note: string): string {
   return prefix + (note ? ` (${note})` : '') + ':';
 }
 
-function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, note = 'redacted'): string {
+function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, note = 'redacted', jev = false): string {
   const meta = buildMeta(email, headerReport);
   // When chunking is disabled, truncate body to 2000 chars as before
   const bodyLimit = config.AGENT_CHUNK_TOKENS > 0 ? email.body.length : 2000;
-  const redactedBody = redact(email.body.slice(0, bodyLimit));
+  let bodyText = redactForBackend(email.body.slice(0, bodyLimit));
+  let linkSection = '';
+  if (jev) {
+    const links = analyzeLinks(bodyText);
+    bodyText = links.strippedBody;
+    if (links.linkSection) linkSection = '\n\n' + links.linkSection;
+  }
 
   const parts = [
     meta,
     '',
     bodyLabel(bodyLimit < email.body.length ? 'Body (truncated)' : 'Body', note),
-    redactedBody,
+    bodyText + linkSection,
   ];
 
   return parts.join('\n');
@@ -300,9 +319,9 @@ function buildSummary(email: EmailSummary, headerReport?: HeaderAnalysisReport |
  * Each chunk includes the metadata header + a portion of the body.
  * Returns a single-element array when chunking is unnecessary.
  */
-function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, chunkTokens: number = config.AGENT_CHUNK_TOKENS, note = 'redacted'): string[] {
+function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisReport | null, chunkTokens: number = config.AGENT_CHUNK_TOKENS, note = 'redacted', jev = false): string[] {
   if (chunkTokens <= 0) {
-    return [buildSummary(email, headerReport, note)];
+    return [buildSummary(email, headerReport, note, jev)];
   }
 
   const meta = buildMeta(email, headerReport);
@@ -311,12 +330,21 @@ function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisRepor
   // Meta is always prepended to every chunk for context but doesn't reduce the body slice size.
   const bodyBudget = chunkTokens * charsPerToken;
 
-  const redactedBody = redact(email.body);
+  const redactedBody = redactForBackend(email.body);
+  // JEV backend: evaluate links separately — the body keeps `[link N]` placeholders and
+  // the domain-level verdicts travel in a compact section appended to the last chunk.
+  let bodyText = redactedBody;
+  let linkSection = '';
+  if (jev) {
+    const links = analyzeLinks(bodyText);
+    bodyText = links.strippedBody;
+    if (links.linkSection) linkSection = '\n\n' + links.linkSection;
+  }
 
-  if (redactedBody.length <= bodyBudget) {
+  if (bodyText.length <= bodyBudget) {
     // Entire body fits in one chunk
-    logger.info('filter', `Email fits in 1 chunk (AGENT_CHUNK_TOKENS=${config.AGENT_CHUNK_TOKENS}, body=${redactedBody.length} chars)`);
-    return [meta + '\n\n' + bodyLabel('Body', note) + '\n' + redactedBody];
+    logger.info('filter', `Email fits in 1 chunk (AGENT_CHUNK_TOKENS=${config.AGENT_CHUNK_TOKENS}, body=${bodyText.length} chars)`);
+    return [meta + '\n\n' + bodyLabel('Body', note) + '\n' + bodyText + linkSection];
   }
 
   // Split body into chunks with 10% overlap for context continuity at boundaries.
@@ -329,15 +357,15 @@ function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisRepor
   let offset = 0;
   // Effective advance per chunk accounts for the overlap
   const effectiveAdvance = bodyBudget - overlapSize;
-  const totalChunks = Math.ceil(redactedBody.length / effectiveAdvance);
+  const totalChunks = Math.ceil(bodyText.length / effectiveAdvance);
 
-  while (offset < redactedBody.length) {
+  while (offset < bodyText.length) {
     let sliceEnd = offset + bodyBudget;
 
     // Don't cut in the middle of a word if possible. Find the last whitespace.
-    if (sliceEnd < redactedBody.length) {
-      const lastSpace = redactedBody.lastIndexOf(' ', sliceEnd);
-      const lastNewline = redactedBody.lastIndexOf('\n', sliceEnd);
+    if (sliceEnd < bodyText.length) {
+      const lastSpace = bodyText.lastIndexOf(' ', sliceEnd);
+      const lastNewline = bodyText.lastIndexOf('\n', sliceEnd);
       const breakPoint = Math.max(lastSpace, lastNewline);
 
       // Only adjust if the whitespace is within a reasonable distance (e.g., within the current chunk)
@@ -346,7 +374,7 @@ function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisRepor
       }
     }
 
-    const slice = redactedBody.slice(offset, sliceEnd);
+    const slice = bodyText.slice(offset, sliceEnd);
     const chunkNum = chunks.length + 1;
     chunks.push(
       meta +
@@ -357,24 +385,27 @@ function splitIntoChunks(email: EmailSummary, headerReport?: HeaderAnalysisRepor
     // Advance by effectiveAdvance (not the full sliceEnd), creating the overlap.
     // Find a natural word boundary for the next chunk's start too.
     const rawNextOffset = offset + effectiveAdvance;
-    const nextNewline = redactedBody.indexOf('\n', rawNextOffset);
-    const nextSpace = redactedBody.indexOf(' ', rawNextOffset);
+    const nextNewline = bodyText.indexOf('\n', rawNextOffset);
+    const nextSpace = bodyText.indexOf(' ', rawNextOffset);
     const nextBreak = Math.min(
-      nextNewline > rawNextOffset ? nextNewline : redactedBody.length,
-      nextSpace > rawNextOffset ? nextSpace : redactedBody.length,
+      nextNewline > rawNextOffset ? nextNewline : bodyText.length,
+      nextSpace > rawNextOffset ? nextSpace : bodyText.length,
     );
-    offset = nextBreak < redactedBody.length ? nextBreak + 1 : sliceEnd;
+    offset = nextBreak < bodyText.length ? nextBreak + 1 : sliceEnd;
 
     if (offset >= sliceEnd) {
       // Safety: don't get stuck — if overlap logic didn't advance us at all, move forward
       offset = sliceEnd;
-      if (sliceEnd < redactedBody.length && (redactedBody[sliceEnd] === ' ' || redactedBody[sliceEnd] === '\n')) {
+      if (sliceEnd < bodyText.length && (bodyText[sliceEnd] === ' ' || bodyText[sliceEnd] === '\n')) {
         offset = sliceEnd + 1;
       }
     }
   }
 
-  logger.info('filter', `Email split into ${chunks.length} chunks (AGENT_CHUNK_TOKENS=${config.AGENT_CHUNK_TOKENS}, body=${redactedBody.length} chars, budget=${bodyBudget} chars/chunk, overlap=${overlapSize} chars)`);
+  // The link-verdict section references the [link N] placeholders, so it travels with the final chunk.
+  if (linkSection) chunks[chunks.length - 1] += linkSection;
+
+  logger.info('filter', `Email split into ${chunks.length} chunks (AGENT_CHUNK_TOKENS=${config.AGENT_CHUNK_TOKENS}, body=${bodyText.length} chars, budget=${bodyBudget} chars/chunk, overlap=${overlapSize} chars)`);
   return chunks;
 }
 
@@ -420,6 +451,14 @@ const PASSTHROUGH: FilterDecision = {
   unavailable: true,
 };
 
+/** `thinking: disabled` request param, per FILTER_THINKING (auto = anthropic.com only). */
+function thinkingParam(): { thinking?: { type: 'disabled' } } {
+  const disable =
+    config.FILTER_THINKING === 'disabled' ||
+    (config.FILTER_THINKING !== 'default' && config.ANTHROPIC_BASE_URL.includes('anthropic.com'));
+  return disable ? { thinking: { type: 'disabled' as const } } : {};
+}
+
 /** Verify connection to the model. */
 export async function checkModelConnection(): Promise<{ ok: boolean; message: string }> {
   if (config.AI_FILTER_BACKEND === 'jev') return checkJevConnection();
@@ -431,6 +470,7 @@ export async function checkModelConnection(): Promise<{ ok: boolean; message: st
       {
         model: config.ANTHROPIC_MODEL,
         max_tokens: 1,
+        ...thinkingParam(),
         messages: [{ role: 'user', content: 'test' }],
       },
       { signal: controller.signal },
@@ -456,12 +496,11 @@ async function callFilterModel(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), config.FILTER_TIMEOUT);
   try {
-    const isAnthropicApi = config.ANTHROPIC_BASE_URL.includes('anthropic.com');
     const response = await getClient().messages.create(
       {
         model: config.ANTHROPIC_MODEL,
         max_tokens: 1024,
-        ...(isAnthropicApi ? { thinking: { type: 'disabled' as const } } : {}),
+        ...thinkingParam(),
         system: systemPrompt,
         messages,
       },
@@ -546,7 +585,7 @@ export async function inspectEmail(email: EmailSummary, contextOverride?: Filter
     headerReport = await analyzeHeaders(email, accountId);
   }
 
-  const chunks = splitIntoChunks(email, headerReport, useJev ? config.JEV_CHUNK_TOKENS : config.AGENT_CHUNK_TOKENS, useJev ? '' : 'redacted');
+  const chunks = splitIntoChunks(email, headerReport, useJev ? config.JEV_CHUNK_TOKENS : config.AGENT_CHUNK_TOKENS, useJev ? '' : 'redacted', useJev);
 
   try {
     // Analyze all chunks (sequentially to respect rate limits)
