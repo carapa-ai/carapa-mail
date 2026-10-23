@@ -82,6 +82,7 @@ Configured systematically in `src/config.ts`.
 - **Filtering Thresholds**: `FILTER_CONFIDENCE_THRESHOLD`, `AGENT_CHUNK_TOKENS`
 - **Security Binaries**: `AV_COMMAND` (e.g., `"clamscan --no-summary -"`)
 - **Toggles**: `AUTO_QUARANTINE` (false for log-only), `INBOUND_SCAN`, `MCP_ENABLED`, `DKIM_VERIFY`, `PII_REDACTION`, `STRIP_REMOTE_IMAGES`
+- **Language filter**: `INBOUND_ALLOWED_SCRIPTS` (comma list of Unicode script names, e.g. `Latin`; empty = off), `INBOUND_FOREIGN_SCRIPT_SHARE` (default 0.3). Deterministic check in `inspectEmail()` (`src/email/script-filter.ts`) for the human `inbound` context only: mail whose subject or text is mostly in another script is quarantined (`foreign_language`) before any AI call. Rules and whitelisted senders still bypass it.
 - **Attachment downloads**: `ATTACHMENT_LINK_TTL_MS` (link expiry, default 15 min). The link *host* is not configured here — see below.
 
 ## Attachment downloads (MCP)

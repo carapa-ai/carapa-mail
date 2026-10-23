@@ -118,6 +118,12 @@ export const INBOUND_SCAN = process.env.INBOUND_SCAN !== 'false';
 export const INBOUND_SCAN_INTERVAL = parseInt(process.env.INBOUND_SCAN_INTERVAL || '60000', 10);
 export const INCOMING_FOLDER = process.env.INCOMING_FOLDER || 'Incoming';
 
+// Inbound language filter: quarantine human-inbound mail written mostly in other Unicode scripts.
+// Comma list of script names (e.g. "Latin" or "Latin,Cyrillic"); empty = off.
+export const INBOUND_ALLOWED_SCRIPTS = (process.env.INBOUND_ALLOWED_SCRIPTS || '').split(',').map(s => s.trim()).filter(Boolean);
+/** Minimum share (0..1) of letters in disallowed scripts that triggers quarantine. */
+export const INBOUND_FOREIGN_SCRIPT_SHARE = parseFloat(process.env.INBOUND_FOREIGN_SCRIPT_SHARE || '0.3');
+
 // External antivirus (e.g. "clamscan --no-summary -")
 export const AV_COMMAND = process.env.AV_COMMAND || '';
 export const AV_TIMEOUT = parseInt(process.env.AV_TIMEOUT || '30000', 10);

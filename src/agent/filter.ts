@@ -13,6 +13,7 @@ import { applyInboundPolicy } from './inbound-policy.js';
 import { jevDecide, checkJevConnection, warnCustomPromptsIgnored, type JevContext } from './jev-filter.js';
 import { analyzeLinks } from './jev-links.js';
 import { getAccountById } from '../accounts.js';
+import { allowedScriptsPattern, describeScripts, detectForeignScript } from '../email/script-filter.js';
 
 let client: Anthropic | null = null;
 
@@ -556,7 +557,35 @@ function analyzeChunk(content: string, filterContext: FilterContext, accountId?:
   });
 }
 
+let allowedScripts: RegExp | null | undefined;
+
+/** Deterministic language filter for human inbound mail (INBOUND_ALLOWED_SCRIPTS). Null = not flagged / disabled. */
+function checkForeignScript(email: EmailSummary): FilterDecision | null {
+  if (allowedScripts === undefined) {
+    try {
+      allowedScripts = allowedScriptsPattern(config.INBOUND_ALLOWED_SCRIPTS);
+    } catch {
+      logger.warn('filter', `Invalid INBOUND_ALLOWED_SCRIPTS "${config.INBOUND_ALLOWED_SCRIPTS.join(',')}" (use Unicode script names, e.g. Latin) — language filter disabled`);
+      allowedScripts = null;
+    }
+  }
+  if (!allowedScripts) return null;
+  const hit = detectForeignScript(email.subject, email.body, allowedScripts, config.INBOUND_FOREIGN_SCRIPT_SHARE);
+  if (!hit) return null;
+  return {
+    action: 'quarantine',
+    reason: `Language filter: ${Math.round(hit.share * 100)}% of the text is in ${describeScripts(hit.scripts)}, outside the allowed scripts (${config.INBOUND_ALLOWED_SCRIPTS.join(', ')})`,
+    confidence: 1,
+    categories: ['foreign_language'],
+  };
+}
+
 export async function inspectEmail(email: EmailSummary, contextOverride?: FilterContext, accountId?: string): Promise<FilterDecision> {
+  if ((contextOverride ?? email.direction) === 'inbound') {
+    const languageDecision = checkForeignScript(email);
+    if (languageDecision) return languageDecision;
+  }
+
   if (!config.AI_FEATURES_ENABLED) {
     return PASSTHROUGH;
   }
