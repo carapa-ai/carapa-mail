@@ -21,7 +21,7 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     secrets:
-      - anthropic_auth_token
+      - anthropic_api_key
       - carapa_mail_token
       - carapa_mail_encryption_key
     env_file:
@@ -51,7 +51,7 @@ volumes:
   store:
 
 secrets:
-  anthropic_auth_token:
+  anthropic_api_key:
     file: ${SECRETS_DIR}/anthropic_api_key
   carapa_mail_token:
     file: ${SECRETS_DIR}/carapa_mail_token
