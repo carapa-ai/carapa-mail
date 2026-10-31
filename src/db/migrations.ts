@@ -187,30 +187,6 @@ const migrations: Migration[] = [
   },
 ];
 
-/**
- * Detect migration level for existing SQLite databases that lack schema_version.
- * Returns the version to seed, or -1 if this is a fresh database.
- */
-async function detectExistingState(adapter: DbAdapter, dialect: Dialect): Promise<number> {
-  if (dialect !== 'sqlite') return -1;
-
-  // Check if any of our tables exist
-  try {
-    const result = await adapter.queryOne<{ c: number }>(
-      "SELECT COUNT(*) as c FROM sqlite_master WHERE type='table' AND name='accounts'",
-    );
-    if (!result || result.c === 0) return -1; // Fresh database
-  } catch {
-    return -1;
-  }
-
-  // Tables exist — this is a pre-migration database.
-  // All legacy migrations (v0-v4: initial schema, permission columns, custom prompts,
-  // mcp token, rate_limits table) were already handled by the old PRAGMA-based system.
-  // Seed at v4 so that newer migrations (whitelist table, strict_tls, etc.) still run.
-  return 4;
-}
-
 export async function runMigrations(adapter: DbAdapter, dialect: Dialect): Promise<void> {
   // Ensure schema_version table exists
   await adapter.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
@@ -220,17 +196,6 @@ export async function runMigrations(adapter: DbAdapter, dialect: Dialect): Promi
     'SELECT MAX(version) as version FROM schema_version',
   );
   let current = row?.version ?? -1;
-
-  // Handle pre-migration SQLite databases
-  if (current === -1) {
-    const detected = await detectExistingState(adapter, dialect);
-    if (detected >= 0) {
-      // Seed version for existing database — schema already exists
-      await adapter.run('INSERT INTO schema_version (version) VALUES (?)', [detected]);
-      console.log(`[db] Detected existing database, seeded schema_version at v${detected}`);
-      current = detected;
-    }
-  }
 
   // getCreateTablesSql() includes columns from all migrations, so any database
   // created by v0 already has the full schema. Detect this by checking for a

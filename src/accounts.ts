@@ -130,23 +130,6 @@ export function authenticateAccount(email: string, password: string): Account | 
   const account = getAccountByEmail(email);
   if (!account) return null;
 
-  // Handle legacy encrypted password or new hash
-  const isEncrypted = account.localPasswordHash.split(':').length === 3;
-  if (isEncrypted) {
-    try {
-      const plaintext = decrypt(account.localPasswordHash);
-      if (plaintext === password) {
-        // Successful legacy login — migrate to hash asynchronously
-        const newHash = hashPassword(password);
-        account.localPasswordHash = newHash;
-        updateAccountRow(account.id, { local_pass_enc: newHash }).catch(console.error);
-        return account;
-      }
-    } catch {
-      return null;
-    }
-  }
-
   if (!verifyPassword(password, account.localPasswordHash)) return null;
   return account;
 }
