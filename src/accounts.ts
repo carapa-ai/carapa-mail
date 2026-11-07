@@ -50,6 +50,10 @@ export interface Account {
   customAgentPromptMode: PromptMode;
   mcpTokenSet: boolean;
   strictTls: boolean;
+  webhookUrl: string;
+  /** Decrypted bearer token for the webhook; never expose it through the API. */
+  webhookToken: string;
+  webhookTokenSet: boolean;
 }
 
 // In-memory cache of decrypted accounts
@@ -100,6 +104,9 @@ function rowToAccount(row: AccountRow): Account {
     customAgentPromptMode: promptModeFromDb(row.use_custom_agent_prompt),
     mcpTokenSet: row.mcp_token_hash !== '',
     strictTls: row.strict_tls !== 0,
+    webhookUrl: row.webhook_url || '',
+    webhookToken: row.webhook_token_enc ? decrypt(row.webhook_token_enc) : '',
+    webhookTokenSet: !!row.webhook_token_enc,
   };
 }
 
@@ -160,6 +167,10 @@ export interface AccountInput {
   customAgentPromptMode?: PromptMode;
   mcpToken?: string;
   strictTls?: boolean;
+  /** Empty string clears. */
+  webhookUrl?: string;
+  /** Write-only; empty string clears. */
+  webhookToken?: string;
 }
 
 export async function addAccount(input: AccountInput): Promise<Account> {
@@ -190,6 +201,8 @@ export async function addAccount(input: AccountInput): Promise<Account> {
     use_custom_agent_prompt: promptModeToDb(input.customAgentPromptMode),
     mcp_token_hash: input.mcpToken ? hashToken(input.mcpToken) : '',
     strict_tls: input.strictTls !== false ? 1 : 0,
+    webhook_url: input.webhookUrl || null,
+    webhook_token_enc: input.webhookToken ? encrypt(input.webhookToken) : null,
     created_at: now,
     updated_at: now,
   };
@@ -229,6 +242,8 @@ export async function updateAccount(id: string, input: Partial<AccountInput>): P
   if (input.customAgentPromptMode !== undefined) updates.use_custom_agent_prompt = promptModeToDb(input.customAgentPromptMode);
   if (input.mcpToken !== undefined) updates.mcp_token_hash = input.mcpToken ? hashToken(input.mcpToken) : '';
   if (input.strictTls !== undefined) updates.strict_tls = input.strictTls ? 1 : 0;
+  if (input.webhookUrl !== undefined) updates.webhook_url = input.webhookUrl || null;
+  if (input.webhookToken !== undefined) updates.webhook_token_enc = input.webhookToken ? encrypt(input.webhookToken) : null;
 
   await updateAccountRow(id, updates);
 

@@ -249,6 +249,25 @@ describe('API Routes', () => {
         expect(res.json().id).toBe('new-acc');
     });
 
+    test('Create and update account - webhook URL rejected when not allowed', async () => {
+        // WEBHOOK_ALLOWED_HOSTS is unset in tests, so any webhook URL is refused
+        const createRoute = matchRoute('POST', '/api/accounts');
+        const body = { id: 'new-acc', email: 'new@test.com', imapHost: 'imap.tld', imapUser: 'u', imapPass: 'p', localPassword: 'lp', webhookUrl: 'http://hook.test:3100/events' };
+        const createRes = new MockResponse();
+        await createRoute!.handler(new MockRequest({ method: 'POST', url: '/api/accounts', body: JSON.stringify(body) }) as unknown as IncomingMessage, createRes as unknown as ServerResponse, createRoute!.params);
+        expect(createRes.statusCode).toBe(400);
+
+        const putRoute = matchRoute('PUT', '/api/accounts/acc1');
+        const putRes = new MockResponse();
+        await putRoute!.handler(new MockRequest({ method: 'PUT', url: '/api/accounts/acc1', body: JSON.stringify({ webhookUrl: 'http://hook.test:3100/events' }), auth: { type: 'admin' } }) as unknown as IncomingMessage, putRes as unknown as ServerResponse, putRoute!.params);
+        expect(putRes.statusCode).toBe(400);
+
+        // Clearing is always allowed
+        const clearRes = new MockResponse();
+        await putRoute!.handler(new MockRequest({ method: 'PUT', url: '/api/accounts/acc1', body: JSON.stringify({ webhookUrl: '' }), auth: { type: 'admin' } }) as unknown as IncomingMessage, clearRes as unknown as ServerResponse, putRoute!.params);
+        expect(clearRes.statusCode).toBe(200);
+    });
+
     test('Quarantine endpoints', async () => {
         (clearScans as any).mockClear();
         const route = matchRoute('GET', '/quarantine/q1');

@@ -69,6 +69,10 @@ export const JEV_CATEGORY_THRESHOLD = parseFloat(process.env.JEV_CATEGORY_THRESH
 export const JEV_REJECT_THRESHOLD = parseFloat(process.env.JEV_REJECT_THRESHOLD || '0.85');
 export const JEV_CHUNK_TOKENS = parseInt(process.env.JEV_CHUNK_TOKENS || '350', 10);
 
+// Per-account webhooks: allowed destinations as `host` (any port) or `host:port`. Empty = webhooks disabled.
+export const WEBHOOK_ALLOWED_HOSTS = (process.env.WEBHOOK_ALLOWED_HOSTS || '')
+  .split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
+
 // Admin
 export const CARAPA_MAIL_TOKEN = readSecret('CARAPA_MAIL_TOKEN', 'carapa_mail_token');
 export const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP === 'true';

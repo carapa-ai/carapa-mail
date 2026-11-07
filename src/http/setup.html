@@ -260,6 +260,23 @@
               <div id="f-mcpTokenStatus" style="font-size:12px;color:#888;margin-top:4px;"></div>
             </div>
 
+            <div id="webhook-section">
+              <div class="section-title">Webhook</div>
+              <div class="form-group">
+                <label for="f-webhookUrl">URL (POSTed for each new inbound mail that passed the filter; empty = off)</label>
+                <input id="f-webhookUrl" name="webhookUrl" type="url" placeholder="http://host:3100/events">
+              </div>
+              <div class="form-group">
+                <label for="f-webhookToken">Bearer token</label>
+                <input id="f-webhookToken" name="webhookToken" type="password" autocomplete="new-password"
+                  placeholder="Leave blank to keep unchanged">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:4px;cursor:pointer;">
+                  <input type="checkbox" id="f-webhookTokenClear"> Remove token
+                </label>
+                <div id="f-webhookTokenStatus" style="font-size:12px;color:#888;margin-top:4px;"></div>
+              </div>
+            </div>
+
             <div id="form-error" class="error"></div>
             <div class="form-actions">
               <button type="button" onclick="hideForm()">Cancel</button>
