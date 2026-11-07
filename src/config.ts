@@ -95,6 +95,9 @@ export const MCP_PUBLIC_URL = process.env.MCP_PUBLIC_URL || '';
 // TTL for tokenized attachment download links (default 15 minutes).
 export const ATTACHMENT_LINK_TTL_MS = parseInt(process.env.ATTACHMENT_LINK_TTL_MS || String(15 * 60 * 1000), 10);
 
+// Folder used by carapamail_save_draft when the account has no \Drafts special-use folder.
+export const DRAFTS_FOLDER = process.env.DRAFTS_FOLDER || 'Drafts';
+
 // Behavior
 export const AUTO_QUARANTINE = process.env.AUTO_QUARANTINE !== 'false';
 export const PII_REDACTION = process.env.PII_REDACTION === 'true';

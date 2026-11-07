@@ -4,7 +4,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { Readable } from 'node:stream';
 import { simpleParser } from 'mailparser';
 import { buildOutboundMessage } from './outbound-message.js';
-import { getMessage, markMessagesRead } from './imap-client.js';
+import { appendDraft, getMessage, markMessagesRead } from './imap-client.js';
 import { registerTools } from './tools.js';
 import type { Account } from '../accounts.js';
 
@@ -138,5 +138,76 @@ describe('mail client support', () => {
     const disabled = await mark({ account: 'allowed', uids: [1], seen: true });
     expect(disabled.isError).toBe(true);
     expect(disabled.content[0].text).toContain('access disabled');
+  });
+
+  test('appendDraft targets the \\Drafts folder, else creates the fallback, flagging \\Draft \\Seen', async () => {
+    const box = (path: string, specialUse?: string) => ({ path, specialUse, flags: new Set<string>() });
+    const make = (boxes: ReturnType<typeof box>[]) => {
+      const append = mock(async (path: string, _raw: Buffer, _flags: string[]) => ({ destination: path, uid: 42 }));
+      const mailboxCreate = mock(async (_path: string) => ({}));
+      const client = (async () => ({ list: async () => boxes, append, mailboxCreate })) as unknown as NonNullable<Parameters<typeof appendDraft>[3]>;
+      return { append, mailboxCreate, client };
+    };
+    const raw = Buffer.from('Subject: x\r\n\r\nbody');
+
+    const withSpecial = make([box('INBOX'), box('INBOX.Entwürfe', '\\Drafts')]);
+    expect(await appendDraft(raw, 'a', 'Drafts', withSpecial.client)).toEqual({ folder: 'INBOX.Entwürfe', uid: 42 });
+    expect(withSpecial.append).toHaveBeenCalledWith('INBOX.Entwürfe', raw, ['\\Draft', '\\Seen']);
+    expect(withSpecial.mailboxCreate).not.toHaveBeenCalled();
+
+    const missing = make([box('INBOX')]);
+    await appendDraft(raw, 'a', 'Drafts', missing.client);
+    expect(missing.mailboxCreate).toHaveBeenCalledWith('Drafts');
+    expect(missing.append).toHaveBeenCalledWith('Drafts', raw, ['\\Draft', '\\Seen']);
+
+    const existing = make([box('INBOX'), box('Drafts')]);
+    await appendDraft(raw, 'a', 'Drafts', existing.client);
+    expect(existing.mailboxCreate).not.toHaveBeenCalled();
+  });
+
+  test('carapamail_save_draft needs its own permission and never relays', async () => {
+    const handlers = new Map<string, (args: any) => Promise<any>>();
+    const accounts: Record<string, Partial<Account>> = {
+      off: { id: 'off', email: 'off@example.com', mcpSendEnabled: true, mcpReceiveEnabled: true, mcpDraftEnabled: false, smtp: { user: 'off@example.com' } as Account['smtp'] },
+      on: { id: 'on', email: 'on@example.com', mcpSendEnabled: false, mcpDraftEnabled: true, smtp: { user: 'on@example.com' } as Account['smtp'] },
+    };
+    const resolve = ((id: string | undefined, mode?: string) => {
+      const a = id ? accounts[id] : undefined;
+      if (!a) return undefined;
+      return mode === 'draft' ? (a.mcpDraftEnabled ? a : undefined) : mode === 'send' ? (a.mcpSendEnabled ? a : undefined) : a;
+    }) as unknown as NonNullable<Parameters<typeof registerTools>[3]>;
+    const append = mock(async (_raw: Buffer, _account: string | undefined, folder: string) => ({ folder, uid: 9 }));
+    const audit = mock(async (_entry: unknown) => {});
+    registerTools(
+      { tool: (name: string, _d: string, _s: unknown, h: (args: unknown) => Promise<any>) => handlers.set(name, h) } as any,
+      ['on', 'off'],
+      'http://mail.test',
+      resolve,
+      { appendDraft: append as any, logAudit: audit as any },
+    );
+    const save = handlers.get('carapamail_save_draft')!;
+    const args = { to: 'bob@example.com', subject: 'Re: Hi', body: 'Hello', inReplyTo: '<p@example.com>', references: ['<p@example.com>'] };
+
+    // mcpSendEnabled does not grant drafts
+    const denied = await save({ ...args, account: 'off' });
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toContain('MCP draft access disabled');
+    expect(append).not.toHaveBeenCalled();
+    // and draft permission does not grant send
+    const send = await handlers.get('carapamail_send')!({ ...args, account: 'on' });
+    expect(send.isError).toBe(true);
+    expect(send.content[0].text).toContain('MCP send access disabled');
+
+    const ok = await save({ ...args, account: 'on' });
+    expect(ok.isError).toBeUndefined();
+    const result = JSON.parse(ok.content[0].text);
+    expect(result).toMatchObject({ folder: 'Drafts', uid: 9 });
+    const parsed = await simpleParser(append.mock.calls[0][0]);
+    expect(parsed.subject).toBe('Re: Hi');
+    expect(parsed.to).toMatchObject({ text: 'bob@example.com' });
+    expect(parsed.inReplyTo).toBe('<p@example.com>');
+    expect(parsed.messageId).toBe(result.messageId);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect((audit.mock.calls[0][0] as any).decision.action).toBe('draft');
   });
 });

@@ -915,6 +915,7 @@ function render() {
         ${a.mcpReceiveEnabled ? '<span class="badge badge-ok">MCP read</span>' : '<span class="badge badge-err">MCP read off</span>'}
         ${a.mcpSendEnabled ? '<span class="badge badge-ok">MCP send</span>' : '<span class="badge badge-pending">MCP send off</span>'}
         ${a.mcpDeleteEnabled ? '<span class="badge badge-ok">MCP delete</span>' : '<span class="badge badge-pending">MCP delete off</span>'}
+        ${a.mcpDraftEnabled ? '<span class="badge badge-ok">MCP drafts</span>' : '<span class="badge badge-pending">MCP drafts off</span>'}
         ${a.mcpTokenSet ? '<span class="badge badge-ok">Token set</span>' : '<span class="badge badge-err">No token</span>'}
       </div>
       <div class="actions">
@@ -993,6 +994,7 @@ function showEditForm(id) {
   document.getElementById('f-mcpReceiveEnabled').checked = acc.mcpReceiveEnabled !== false;
   document.getElementById('f-mcpSendEnabled').checked = acc.mcpSendEnabled === true;
   document.getElementById('f-mcpDeleteEnabled').checked = acc.mcpDeleteEnabled === true;
+  document.getElementById('f-mcpDraftEnabled').checked = acc.mcpDraftEnabled === true;
   document.getElementById('f-mcpToken').value = '';
   document.getElementById('f-mcpTokenStatus').textContent = acc.mcpTokenSet ? 'Token is set. Leave blank to keep, or enter a new one.' : 'No token set.';
   document.getElementById('f-webhookUrl').value = acc.webhookUrl || '';
@@ -1033,6 +1035,7 @@ async function handleSubmit(e) {
   data.mcpReceiveEnabled = document.getElementById('f-mcpReceiveEnabled').checked;
   data.mcpSendEnabled = document.getElementById('f-mcpSendEnabled').checked;
   data.mcpDeleteEnabled = document.getElementById('f-mcpDeleteEnabled').checked;
+  data.mcpDraftEnabled = document.getElementById('f-mcpDraftEnabled').checked;
   const mcpToken = document.getElementById('f-mcpToken').value;
   if (mcpToken) data.mcpToken = mcpToken;
   // Webhook: in edit mode an empty URL clears it; the token is write-only (blank keeps it)
