@@ -101,6 +101,8 @@ export function getCreateTablesSql(dialect: Dialect): string {
       use_custom_agent_prompt INTEGER NOT NULL DEFAULT 0,
       mcp_token_hash TEXT NOT NULL DEFAULT '',
       strict_tls INTEGER NOT NULL DEFAULT 1,
+      webhook_url TEXT,
+      webhook_token_enc TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );

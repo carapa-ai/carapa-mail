@@ -960,6 +960,7 @@ function showAddForm() {
   document.getElementById('f-mcpToken').value = '';
   document.getElementById('f-mcpToken').type = 'password';
   document.getElementById('f-mcpTokenStatus').textContent = '';
+  document.getElementById('f-webhookTokenStatus').textContent = '';
   document.getElementById('form-error').textContent = '';
   // Seed the defaults as "ours" so provider detection can upgrade them
   // (e.g. Yahoo 587/STARTTLS -> 465/TLS) without treating them as user edits.
@@ -994,6 +995,10 @@ function showEditForm(id) {
   document.getElementById('f-mcpDeleteEnabled').checked = acc.mcpDeleteEnabled === true;
   document.getElementById('f-mcpToken').value = '';
   document.getElementById('f-mcpTokenStatus').textContent = acc.mcpTokenSet ? 'Token is set. Leave blank to keep, or enter a new one.' : 'No token set.';
+  document.getElementById('f-webhookUrl').value = acc.webhookUrl || '';
+  document.getElementById('f-webhookToken').value = '';
+  document.getElementById('f-webhookTokenClear').checked = false;
+  document.getElementById('f-webhookTokenStatus').textContent = acc.webhookTokenSet ? 'Token is set. Leave blank to keep, or enter a new one.' : 'No token set.';
   document.getElementById('form-error').textContent = '';
   // Editing an existing account: never auto-overwrite its saved values.
   autofilled = {};
@@ -1030,6 +1035,12 @@ async function handleSubmit(e) {
   data.mcpDeleteEnabled = document.getElementById('f-mcpDeleteEnabled').checked;
   const mcpToken = document.getElementById('f-mcpToken').value;
   if (mcpToken) data.mcpToken = mcpToken;
+  // Webhook: in edit mode an empty URL clears it; the token is write-only (blank keeps it)
+  const webhookUrl = document.getElementById('f-webhookUrl').value.trim();
+  const webhookToken = document.getElementById('f-webhookToken').value;
+  if (webhookUrl || mode !== 'add') data.webhookUrl = webhookUrl;
+  if (webhookToken) data.webhookToken = webhookToken;
+  else if (document.getElementById('f-webhookTokenClear').checked) data.webhookToken = '';
   const submitBtn = document.getElementById('form-submit');
   try {
     if (mode === 'add') {

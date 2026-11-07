@@ -185,6 +185,20 @@ const migrations: Migration[] = [
     description: 'Use default whitelist scope globally and consolidate all-account manual copies',
     up: async adapter => { await consolidateGlobalWhitelist(adapter); },
   },
+  {
+    version: 13,
+    description: 'Add webhook_url and webhook_token_enc columns to accounts',
+    up: async (adapter, dialect) => {
+      const ifNotExists = dialect === 'postgres' ? ' IF NOT EXISTS' : '';
+      for (const col of ['webhook_url', 'webhook_token_enc']) {
+        try {
+          await adapter.exec(`ALTER TABLE accounts ADD COLUMN${ifNotExists} ${col} TEXT;`);
+        } catch {
+          // Column may already exist if database was created with full schema
+        }
+      }
+    },
+  },
 ];
 
 export async function runMigrations(adapter: DbAdapter, dialect: Dialect): Promise<void> {

@@ -156,6 +156,7 @@ Each account card shows IMAP/SMTP server info, permission badges, and action but
 - **Security** — STARTTLS, TLS, or None for the SMTP connection; **Strict TLS** toggle for upstream certificate verification
 - **Permissions** — toggle Inbound (IMAP scanning), Outbound (SMTP relay), MCP read, and MCP send independently
 - **MCP Token** — generate or set a bearer token for MCP client access
+- **Webhook** — optional URL that receives a [JSON event](#webhooks) for each new inbound mail that passed the filter, plus a write-only bearer token (stored encrypted, never shown again; tick *Remove token* to clear it). Requires `WEBHOOK_ALLOWED_HOSTS`; an empty URL turns the webhook off
 
 **Test Connection** checks connectivity to the upstream IMAP and SMTP servers, but only tests services that are currently enabled for the account.
 
@@ -226,6 +227,7 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `DATABASE_URL` | — | PostgreSQL connection string (required when `DB_TYPE=postgres`). Example: `postgres://user:pass@localhost:5432/carapamail` |
 | `AV_COMMAND` | — | CLI antivirus command. Each attachment is piped via stdin; exit code 0 = clean. Example: `clamscan --no-summary -` |
 | `AV_TIMEOUT` | `30000` | Antivirus scan timeout (ms). If exceeded, the attachment is treated as suspicious |
+| `WEBHOOK_ALLOWED_HOSTS` | — | Comma-separated `host` (any port) or `host:port` entries that account webhooks may point at. Unset/empty = no webhook is ever sent. Saving a webhook URL that is not http(s) or not in the list is rejected with HTTP 400; the list is checked again at send time |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ### Database
@@ -336,6 +338,20 @@ All list/search tools return paginated results with `{ items, total, page, total
 The `url` is a short-lived, single-purpose link served at `GET /attachments/<token>` on the **MCP port** (so it rides the same ingress the agent already uses to reach `/mcp`). The token is the only credential (stored sha256-hashed; TTL `ATTACHMENT_LINK_TTL_MS`, default 15 min). Fetch the URL to stream the bytes before it expires.
 
 **Link host.** carapa-mail can't infer which network path the caller used (a proxy may rewrite `Host`), so the calling ingress *declares* the base via the `x-carapamail-public-base` header; carapa-mail falls back to `MCP_PUBLIC_URL`, then `PUBLIC_HOSTNAME`, then the request host. For example, agents reaching carapa-mail through the carapa-box api-relay get a relay-reachable `http://api-relay:8080/carapa-mail/attachments/<token>` link, and carapa-board fetches the bytes server-side and re-hosts them so its web users can open them.
+
+## Webhooks
+
+Each account can have a webhook (`webhookUrl`, write-only `webhookToken`; the API only returns `webhookTokenSet`; an empty string clears a field). When the inbound scanner lets a new message pass and the message has reached its final folder (after the `move_to` move, or after the INBOX UID-refresh bounce), carapa-mail sends one `POST <webhookUrl>` with `Content-Type: application/json` and, if a token is set, `Authorization: Bearer <token>`. Rejected/quarantined mail, the first-run baseline and already-scanned messages never fire. The body is a CarapaBrain `POST /events` envelope with metadata only (no body text, attachments or other headers):
+
+```json
+{"type":"webhook_received","timestamp":"2026-01-01T12:00:00.000Z","payload":{"source":"carapa-mail","event":"mail.received","account":"me@example.com","account_id":"me","message_id":"<abc@example.com>","folder":"INBOX","uid":123,"uid_validity":456,"from":"Alice <alice@example.com>","subject":"Hello","date":"2026-01-01T11:59:00.000Z","categories":[]}}
+```
+
+`folder`/`uid` are the message's final location; `uid` is `null` when the IMAP server does not report the new UID. The subject is cut to 300 characters.
+
+Delivery never blocks or changes scanning. A response with status 2xx counts as delivered; 3xx (redirects are not followed), 4xx, 5xx, a 10 s timeout or a network error is a failure. A failed delivery is retried after about 2 s and 10 s: **at most 3 attempts**, in memory only. After the last failure carapa-mail writes one warning log and one audit-log entry (direction `webhook`). A restart during retries loses that notification, and a receiver that accepted but timed out may get a duplicate, so receivers should dedupe by `message_id`.
+
+**Pointing it at CarapaBrain:** set the URL to `http://<brain-host>:3100/events` and the token to a CarapaBrain webhook token for the receiving project, and add `<brain-host>` (or `<brain-host>:3100`) to `WEBHOOK_ALLOWED_HOSTS`. The default `docker-compose.yml` shares no network with carapa-brain, so either use `host.docker.internal:3100` (`host-gateway` is already in `extra_hosts`) or attach both containers to a shared network. If an HTTP proxy env is set, add the brain host to `NO_PROXY`.
 
 ## Admin API
 

@@ -53,6 +53,7 @@ import {
 } from '../config.js';
 import { randomUUID } from 'crypto';
 import { logger } from '../logger.js';
+import { validateWebhookInput } from '../webhook.js';
 import { checkRateLimit, recordAttempt } from '../rate-limiter.js';
 
 function requireAdmin(req: IncomingMessage, res: ServerResponse): boolean {
@@ -235,6 +236,7 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
         inboundEnabled: a.inboundEnabled, outboundEnabled: a.outboundEnabled,
         mcpReceiveEnabled: a.mcpReceiveEnabled, mcpSendEnabled: a.mcpSendEnabled, mcpDeleteEnabled: a.mcpDeleteEnabled,
         mcpTokenSet: a.mcpTokenSet,
+        webhookUrl: a.webhookUrl, webhookTokenSet: a.webhookTokenSet,
         customInboundPrompt: a.customInboundPrompt, customOutboundPrompt: a.customOutboundPrompt, customAgentPrompt: a.customAgentPrompt,
         customInboundPromptMode: a.customInboundPromptMode, customOutboundPromptMode: a.customOutboundPromptMode, customAgentPromptMode: a.customAgentPromptMode,
       }) : null;
@@ -294,7 +296,12 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
         mcpSendEnabled: body.mcpSendEnabled,
         mcpDeleteEnabled: body.mcpDeleteEnabled,
         mcpToken: body.mcpToken,
+        webhookUrl: body.webhookUrl,
+        webhookToken: body.webhookToken,
       };
+
+      const webhookError = validateWebhookInput(body);
+      if (webhookError) return json(res, { error: webhookError }, 400);
 
       // Validate connectivity before saving
       const imapCreds = (input.imapHost && input.imapPass)
@@ -328,6 +335,8 @@ const routes: { method: string; pattern: RegExp; handler: RouteHandler }[] = [
       }
       const body = await safeJsonParse(req, res);
       if (body === null) return;
+      const webhookError = validateWebhookInput(body);
+      if (webhookError) return json(res, { error: webhookError }, 400);
       const updated = await updateAccount(params.id, body);
       if (!updated) return json(res, { error: 'Account not found' }, 404);
       json(res, { id: updated.id, email: updated.email });
