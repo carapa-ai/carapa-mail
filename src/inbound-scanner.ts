@@ -60,13 +60,13 @@ interface ScannerLoop {
   stopped: boolean;
   knownFolders: Set<string>;
   /**
-   * Webhook identities (count per key) of messages announced after a bounce whose new INBOX UID is
-   * unknown. They come back as "new" messages in the next poll (`Expected`), where they must not be
-   * announced again; `Next` collects the ones expected again after this poll. Only messages that can
-   * really come back are tracked, so these maps stay as small as the backlog of such messages.
+   * `<uidValidity>:<uid>` of INBOX messages that are re-arrivals (this poll) of messages already
+   * announced by webhook, and the same for the next poll. A message bounced without a recorded new
+   * UID is scanned again as a "new" message; its exact new UID is found right after the bounce
+   * (see trackRearrivals) so it is not announced a second time.
    */
-  rebounceExpected: Map<string, number>;
-  rebounceNext: Map<string, number>;
+  rearrivals: Set<string>;
+  rearrivalsNext: Set<string>;
 }
 
 function createClient(account: Account): ImapFlow {
@@ -101,25 +101,27 @@ async function ensureFolder(c: ImapFlow, folder: string, knownFolders: Set<strin
 }
 
 /** Message metadata kept until a passed message reaches its final folder, then sent as webhook. */
-type WebhookMeta = Omit<WebhookMessage, 'folder' | 'uid' | 'uidValidity'> & { inboxUidValidity: number };
+type WebhookMeta = Omit<WebhookMessage, 'folder' | 'uid' | 'uidValidity'> & {
+  inboxUidValidity: number;
+  /** Matches an envelope seen later in INBOX with the same Message-ID (or from/subject/date without one). */
+  key: string;
+  /** This scan is the re-scan of a message that was already announced: never announce it again. */
+  rearrival: boolean;
+};
 
-/**
- * Send the webhook for a passed message; uses the live account settings (they may have been edited).
- * `rescannable`: the message's new INBOX UID is unknown/unrecorded, so the next poll sees it again.
- */
-function fireWebhook(
-  loop: ScannerLoop, meta: WebhookMeta, folder: string, uid: number | null, uidValidity: number | null, rescannable = false,
-): void {
+function envelopeKey(env: { messageId?: string; from?: { name?: string; address?: string }[]; subject?: string; date?: Date } | undefined): string {
+  return env?.messageId || `${formatAddress(env?.from)}\n${env?.subject || '(no subject)'}\n${isoDate(env?.date)}`;
+}
+
+function isoDate(d: Date | undefined): string | null {
+  const date = d ? new Date(d) : null;
+  return date && !isNaN(date.getTime()) ? date.toISOString() : null;
+}
+
+/** Send the webhook for a passed message; uses the live account settings (they may have been edited). */
+function fireWebhook(loop: ScannerLoop, meta: WebhookMeta, folder: string, uid: number | null, uidValidity: number | null): void {
   const account = getAccountById(loop.account.id) ?? loop.account;
-  if (!account.webhookUrl) return;
-  const key = meta.messageId ?? `${meta.from}\n${meta.subject}\n${meta.date}`;
-  if (rescannable) loop.rebounceNext.set(key, (loop.rebounceNext.get(key) ?? 0) + 1);
-  // Re-arrival of a message announced in the previous poll: it keeps coming back until its UID is known
-  const expected = loop.rebounceExpected.get(key) ?? 0;
-  if (expected > 0) {
-    loop.rebounceExpected.set(key, expected - 1);
-    return;
-  }
+  if (!account.webhookUrl || meta.rearrival) return;
   scannerDeps.notifyWebhook(account, { ...meta, folder, uid, uidValidity });
 }
 
@@ -276,16 +278,17 @@ async function processMessage(loop: ScannerLoop, uid: number, uidValidity: numbe
     return null;
   }
 
-  const envDate = msg.envelope?.date ? new Date(msg.envelope.date) : null;
   const meta: WebhookMeta = {
     accountId: account.id,
     accountEmail: account.email,
     messageId: msg.envelope?.messageId || null,
     from,
     subject,
-    date: envDate && !isNaN(envDate.getTime()) ? envDate.toISOString() : null,
+    date: isoDate(msg.envelope?.date),
     categories: decision.categories,
     inboxUidValidity: uidValidity,
+    key: envelopeKey(msg.envelope),
+    rearrival: loop.rearrivals.has(`${uidValidity}:${uid}`),
   };
 
   if (decision.action === 'pass' && moveTarget) {
@@ -317,6 +320,7 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
   // Collect UIDs that need a bounce (passed, staying in INBOX), with their webhook metadata
   const bouncePending: number[] = [];
   const hooks = new Map<number, { meta: WebhookMeta; incomingUid?: number }>();
+  let maxScannedUid = 0;
 
   const lock = await client.getMailboxLock(FOLDER);
   try {
@@ -326,9 +330,9 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     const uidValidity = Number(mailbox.uidValidity);
     const state = await scannerDeps.getScannerState(FOLDER, account.id);
 
-    // Messages announced after an unmapped bounce re-appear in this poll (see ScannerLoop.rebounceExpected)
-    loop.rebounceExpected = loop.rebounceNext;
-    loop.rebounceNext = new Map();
+    // Re-arrivals found after the previous poll's bounce are processed in this poll (see ScannerLoop.rearrivals)
+    loop.rearrivals = loop.rearrivalsNext;
+    loop.rearrivalsNext = new Set();
 
     let startUid: number;
     if (!state || state.uid_validity !== uidValidity) {
@@ -353,6 +357,7 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     if (newUids.length === 0) return;
 
     logger.info('scanner', `[${account.id}] Found ${newUids.length} new message(s) to scan`);
+    maxScannedUid = newUids[newUids.length - 1];
 
     let lastProcessed = startUid;
     for (const uid of newUids) {
@@ -406,6 +411,8 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     for (const h of hooks.values()) if (h.incomingUid) hookByIncomingUid.set(h.incomingUid, h.meta);
     // Moved out without a UID mapping: can only be announced (uid null) once the bounce-back is complete
     const unmapped = [...hooks.values()].filter(h => !h.incomingUid).map(h => h.meta);
+    // Messages that come back to INBOX with a UID the scanner has not recorded: they are scanned again
+    const rescannable: WebhookMeta[] = [];
     let bounceBackFailed = false;
     let movedBack = 0;
     let incomingLock;
@@ -444,7 +451,8 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
           if (meta) {
             const newUid = moveResult.uidMap?.get(uid);
             const destUv = moveResult.uidValidity ? Number(moveResult.uidValidity) : meta.inboxUidValidity;
-            fireWebhook(loop, meta, FOLDER, newUid ?? null, newUid ? destUv : meta.inboxUidValidity, !recorded);
+            fireWebhook(loop, meta, FOLDER, newUid ?? null, newUid ? destUv : meta.inboxUidValidity);
+            if (!recorded) rescannable.push(meta);
           }
         } catch (e: any) {
           bounceBackFailed = true;
@@ -454,8 +462,11 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
 
       // Without a UID mapping the individual messages cannot be matched: announce them only when
       // every message in Incoming was moved back and there were at least as many as we moved out.
-      if (!bounceBackFailed && movedBack >= unmapped.length) {
-        for (const meta of unmapped) fireWebhook(loop, meta, FOLDER, null, meta.inboxUidValidity, true);
+      const confirmed = !bounceBackFailed && movedBack >= unmapped.length;
+      for (const meta of unmapped) {
+        if (confirmed) fireWebhook(loop, meta, FOLDER, null, meta.inboxUidValidity);
+        // Announced now or earlier: either way a re-scan must not announce it again
+        if (confirmed || meta.rearrival) rescannable.push(meta);
       }
 
       if (incomingUids.length > 0) {
@@ -464,6 +475,43 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     } finally {
       incomingLock.release();
     }
+
+    const webhookUrl = (getAccountById(account.id) ?? account).webhookUrl;
+    if (webhookUrl && rescannable.length > 0) {
+      await trackRearrivals(loop, rescannable, maxScannedUid + 1).catch(e =>
+        logger.warn('scanner', `[${account.id}] Could not track bounced messages for webhook: ${e.message}`));
+    }
+  }
+}
+
+/**
+ * After a bounce whose new INBOX UIDs were not recorded: those messages are scanned again in the
+ * next poll. Find their actual UIDs now (INBOX UIDs from `fromUid` on that are not recorded as
+ * scanned) and pair them with the bounced messages by envelope, so only these UIDs, not any later
+ * message with similar metadata, are treated as re-arrivals. A message that is gone or replaced by
+ * the next poll simply never matches.
+ */
+async function trackRearrivals(loop: ScannerLoop, bounced: WebhookMeta[], fromUid: number): Promise<void> {
+  const { client, account } = loop;
+  if (!client) return;
+  const pending = new Map<string, number>();
+  for (const m of bounced) pending.set(m.key, (pending.get(m.key) ?? 0) + 1);
+
+  const lock = await client.getMailboxLock(FOLDER);
+  try {
+    const uidValidity = Number(client.mailbox ? client.mailbox.uidValidity : 0);
+    const arrived: { uid: number; key: string }[] = [];
+    for await (const m of client.fetch(`${fromUid}:*`, { envelope: true, uid: true }, { uid: true })) {
+      if (m.uid >= fromUid) arrived.push({ uid: m.uid, key: envelopeKey(m.envelope) });
+    }
+    for (const { uid, key } of arrived.sort((a, b) => a.uid - b.uid)) {
+      const left = pending.get(key) ?? 0;
+      if (left === 0 || (await scannerDeps.getScan(FOLDER, uid, uidValidity, 'inbound', account.id))?.action === 'pass') continue;
+      pending.set(key, left - 1);
+      loop.rearrivalsNext.add(`${uidValidity}:${uid}`);
+    }
+  } finally {
+    lock.release();
   }
 }
 
@@ -526,8 +574,8 @@ export async function startInboundScanner(): Promise<{ stop: () => void }> {
       pollTimer: null,
       stopped: false,
       knownFolders: new Set(),
-      rebounceExpected: new Map(),
-      rebounceNext: new Map(),
+      rearrivals: new Set(),
+      rearrivalsNext: new Set(),
     };
     loops.push(loop);
 
