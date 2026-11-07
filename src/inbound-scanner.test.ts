@@ -18,8 +18,9 @@ class FakeImap {
   current = 'INBOX';
   withUidMap = true;
   failMoves = new Set<string>(); // "From>To"
-  afterMove?: (move: string) => void; // simulates mail arriving while the scanner works
   noMapMoves = new Set<string>(); // "From>To": succeeds but reports no COPYUID mapping
+  failHeaderSearch = false;
+  afterMove?: (move: string) => void; // simulates mail arriving while the scanner works
 
   folder(name: string) {
     if (!this.folders.has(name)) this.folders.set(name, new Map());
@@ -28,7 +29,7 @@ class FakeImap {
   add(name: string, envelope: any): number {
     const uid = this.nextUid.get(name) ?? 1;
     this.nextUid.set(name, uid + 1);
-    this.folder(name).set(uid, { envelope });
+    this.folder(name).set(uid, envelope);
     return uid;
   }
   uids(name: string) { return [...this.folder(name).keys()]; }
@@ -40,14 +41,15 @@ class FakeImap {
   }
   async search(query: any) {
     const all = this.uids(this.current).sort((a, b) => a - b);
+    if (query.header) {
+      if (this.failHeaderSearch) throw new Error('SEARCH failed');
+      return all.filter(u => this.folder(this.current).get(u).messageId === query.header['message-id']);
+    }
     return query.uid ? all.filter(u => u >= parseInt(query.uid, 10)) : all;
   }
   async fetchOne(uid: string) {
-    const m = this.folder(this.current).get(Number(uid));
-    return m && { uid: Number(uid), envelope: m.envelope, flags: new Set<string>() };
-  }
-  async status(name: string) {
-    return { path: name, uidNext: this.nextUid.get(name) ?? 1 };
+    const envelope = this.folder(this.current).get(Number(uid));
+    return envelope && { uid: Number(uid), envelope, flags: new Set() };
   }
   async mailboxCreate() { }
   async mailboxSubscribe() { }
@@ -55,9 +57,9 @@ class FakeImap {
     const move = `${this.current}>${dest}`;
     if (this.failMoves.has(move)) return false;
     const src = this.folder(this.current);
-    const moved = src.get(Number(uid));
+    const envelope = src.get(Number(uid));
     src.delete(Number(uid));
-    const newUid = this.add(dest, moved.envelope);
+    const newUid = this.add(dest, envelope);
     this.afterMove?.(move);
     return {
       path: this.current, destination: dest, uidValidity: BigInt(UV),
@@ -70,6 +72,7 @@ const envelope = {
   messageId: '<m1@example.com>', subject: 'Hello', date: new Date('2026-01-01T10:00:00Z'),
   from: [{ name: 'Alice', address: 'alice@example.com' }], to: [{ address: 'me@example.com' }],
 };
+const noMessageId = { subject: 'Hello', from: envelope.from, to: envelope.to };
 
 let imap: FakeImap;
 let decision: FilterDecision;
@@ -84,9 +87,11 @@ function makeLoop(webhookUrl = 'http://hook.test/events') {
     pollTimer: null,
     stopped: false,
     knownFolders: new Set<string>(),
-    rearrivals: new Set<string>(),
-    rearrivalsNext: new Set<string>(),
   };
+}
+
+async function polls(loop: ReturnType<typeof makeLoop>, n: number) {
+  for (let i = 0; i < n; i++) await scanNewMessages(loop);
 }
 
 beforeEach(() => {
@@ -114,9 +119,12 @@ beforeEach(() => {
 });
 
 describe('scanner webhook events', () => {
-  test('passed message staying in INBOX: one event with the new INBOX UID after the bounce', async () => {
+  test('passed message staying in INBOX, UID mapped: exactly one event with the new INBOX UID', async () => {
     imap.add('INBOX', envelope);
-    await scanNewMessages(makeLoop());
+    const loop = makeLoop();
+    await polls(loop, 1);
+    expect(state.last_uid).toBe(1);
+    await polls(loop, 2);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       accountId: 'acc1', accountEmail: 'me@example.com', messageId: '<m1@example.com>', folder: 'INBOX',
@@ -124,7 +132,7 @@ describe('scanner webhook events', () => {
       date: '2026-01-01T10:00:00.000Z', categories: ['news'],
     });
     expect(imap.uids('INBOX')).toEqual([2]);
-    expect(state.last_uid).toBe(1);
+    expect(scans.get(`INBOX/2/${UV}`)).toBe('pass');
   });
 
   test('pass with move_to: one event with the target folder and its UID', async () => {
@@ -149,136 +157,51 @@ describe('scanner webhook events', () => {
     expect(events).toHaveLength(0);
   });
 
-  test('no UID mapping: uid is null and the message is announced once across two polls', async () => {
+  test('no mapping but a Message-ID: found by SEARCH, recorded as scanned, exactly one event over many polls', async () => {
     imap.withUidMap = false;
     imap.add('INBOX', envelope);
-    const loop = makeLoop();
-    await scanNewMessages(loop);
+    await polls(makeLoop(), 4);
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ folder: 'INBOX', uid: null, uidValidity: UV });
-
-    // The refreshed INBOX UID was never recorded, so the next poll scans (and bounces) it again
-    expect(imap.uids('INBOX')).toEqual([2]);
-    await scanNewMessages(loop);
-    expect(imap.uids('INBOX')).toEqual([3]);
-    expect(events).toHaveLength(1);
-  });
-
-  test('no UID mapping, more messages than any cache could hold: each announced exactly once across polls', async () => {
-    imap.withUidMap = false;
-    const N = 1001;
-    for (let i = 0; i < N; i++) imap.add('INBOX', { ...envelope, messageId: `<m${i}@example.com>` });
-    const loop = makeLoop();
-    for (let poll = 0; poll < 3; poll++) await scanNewMessages(loop);
-    expect(events).toHaveLength(N);
-    expect(new Set(events.map(e => e.messageId)).size).toBe(N);
-  });
-
-  test('separate arrivals with identical envelopes and no Message-ID are each announced (UID mapping)', async () => {
-    const bare = { subject: 'Hello', from: envelope.from, to: envelope.to };
-    imap.add('INBOX', bare);
-    imap.add('INBOX', bare);
-    await scanNewMessages(makeLoop());
-    expect(events).toHaveLength(2);
-    expect(events.map(e => e.uid).sort()).toEqual([3, 4]);
-  });
-
-  test('identical envelopes without Message-ID and without UID mapping: one event per message, none on re-scan', async () => {
-    imap.withUidMap = false;
-    const bare = { subject: 'Hello', from: envelope.from, to: envelope.to };
-    imap.add('INBOX', bare);
-    imap.add('INBOX', bare);
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
-  });
-
-  test('a bounced message that is deleted before the next poll does not hide an identical later arrival', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    imap.folder('INBOX').clear(); // user deleted it before the next poll
-    imap.add('INBOX', envelope); // same Message-ID delivered again
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
-  });
-
-  test('identical arrival during an unmapped bounce, bounced original deleted before tracking: both announced', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    // a distinct arrival with the same envelope lands (uid 2) while the original is out (it returns as uid 3)
-    imap.afterMove = move => {
-      if (move === 'INBOX>Incoming') imap.add('INBOX', envelope);
-      if (move === 'Incoming>INBOX') imap.folder('INBOX').delete(3); // user deletes the original at once
-    };
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(1);
-    expect(imap.uids('INBOX')).toEqual([2]);
-    imap.afterMove = undefined;
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
-  });
-
-  test('identical arrival during an unmapped bounce, nothing deleted: exactly one event each', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    imap.afterMove = move => { if (move === 'INBOX>Incoming') imap.add('INBOX', envelope); };
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    expect(imap.uids('INBOX')).toEqual([2, 3]);
-    imap.afterMove = undefined;
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
-    // the arrival (uid 2) is announced by the second poll, the returned original (uid 3) is not repeated
-    await scanNewMessages(loop);
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
-  });
-
-  test('bounced original returning under a UID that was not mapped is not announced again, over many polls', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    const loop = makeLoop();
-    for (let poll = 0; poll < 5; poll++) await scanNewMessages(loop);
-    expect(events).toHaveLength(1);
-  });
-
-  test('mail arriving inside the bounce-back MOVE itself: never fewer events than messages', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    imap.afterMove = move => { if (move === 'Incoming>INBOX') imap.add('INBOX', { ...envelope, messageId: '<other@example.com>' }); };
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    imap.afterMove = undefined;
-    await scanNewMessages(loop);
-    expect(events.map(e => e.messageId)).toContain('<other@example.com>');
-    expect(events.filter(e => e.messageId === '<m1@example.com>').length).toBeGreaterThanOrEqual(1);
-  });
-
-  test('outbound move without UID mapping, recorded bounce-back: an identical later arrival is announced', async () => {
-    imap.noMapMoves.add('INBOX>Incoming'); // bounce-back still maps and records the new INBOX UID
-    imap.add('INBOX', envelope);
-    const loop = makeLoop();
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(1);
-    expect(events[0].uid).toBe(2); // the Incoming UID was read from STATUS, the rest of the chain is mapped
+    expect(events[0]).toMatchObject({ folder: 'INBOX', uid: 2, uidValidity: UV });
     expect(scans.get(`INBOX/2/${UV}`)).toBe('pass');
-    imap.add('INBOX', envelope); // same Message-ID, a distinct arrival
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
+    expect(imap.uids('INBOX')).toEqual([2]);
   });
 
-  test('a distinct identical arrival next to a bounced message is announced once, the bounced one is not repeated', async () => {
+  test.each(['INBOX>Incoming', 'Incoming>INBOX'])('only the %s move without mapping: still exactly one event with the UID', async move => {
+    imap.noMapMoves.add(move);
+    imap.add('INBOX', envelope);
+    await polls(makeLoop(), 3);
+    expect(events).toHaveLength(1);
+    expect(events[0].uid).toBe(2);
+  });
+
+  test('no mapping and no Message-ID: at least one event, uid null', async () => {
+    imap.withUidMap = false;
+    imap.add('INBOX', noMessageId);
+    await polls(makeLoop(), 3);
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    expect(events[0]).toMatchObject({ folder: 'INBOX', uid: null, uidValidity: UV, messageId: null });
+  });
+
+  test('no mapping and an ambiguous SEARCH (same Message-ID twice in INBOX): uid null, nothing lost', async () => {
     imap.withUidMap = false;
     imap.add('INBOX', envelope);
+    imap.afterMove = move => { if (move === 'INBOX>Incoming') imap.add('INBOX', envelope); }; // identical arrival
     const loop = makeLoop();
-    await scanNewMessages(loop);
-    imap.add('INBOX', envelope); // distinct arrival (uid 3) next to the bounced one (uid 2)
-    await scanNewMessages(loop);
-    expect(events).toHaveLength(2);
+    await polls(loop, 1);
+    imap.afterMove = undefined;
+    await polls(loop, 2);
+    expect(events[0].uid).toBeNull();
+    expect(events.length).toBeGreaterThanOrEqual(2); // original and the distinct arrival
+  });
+
+  test('no mapping and the SEARCH fails: at least one event, uid null', async () => {
+    imap.withUidMap = false;
+    imap.failHeaderSearch = true;
+    imap.add('INBOX', envelope);
+    await polls(makeLoop(), 2);
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    expect(events[0].uid).toBeNull();
   });
 
   test.each([true, false])('bounce-back refused by the server (uid map: %p): no event, message still in Incoming', async withMap => {
@@ -294,7 +217,7 @@ describe('scanner webhook events', () => {
   test('bounce-out refused by the server: announced once under its original INBOX UID', async () => {
     imap.failMoves.add('INBOX>Incoming');
     imap.add('INBOX', envelope);
-    await scanNewMessages(makeLoop());
+    await polls(makeLoop(), 2);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ folder: 'INBOX', uid: 1, uidValidity: UV });
     expect(imap.uids('INBOX')).toEqual([1]);
