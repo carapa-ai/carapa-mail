@@ -1,8 +1,9 @@
 // Required Notice: Copyright Regun Software SRL (https://carapa.ai)
 
-import { expect, test, describe, beforeEach, afterAll } from 'bun:test';
+import { expect, test, describe, beforeEach, afterAll, spyOn } from 'bun:test';
 import { scanNewMessages, scannerDeps } from './inbound-scanner.js';
 import type { FilterDecision } from './types.js';
+import { logger } from './logger.js';
 
 const realDeps = { ...scannerDeps };
 afterAll(() => Object.assign(scannerDeps, realDeps));
@@ -19,7 +20,7 @@ class FakeImap {
   withUidMap = true;
   failMoves = new Set<string>(); // "From>To"
   noMapMoves = new Set<string>(); // "From>To": succeeds but reports no COPYUID mapping
-  failHeaderSearch = false;
+  throwMoves = new Set<string>(); // "From>To": the command throws
   afterMove?: (move: string) => void; // simulates mail arriving while the scanner works
 
   folder(name: string) {
@@ -41,10 +42,6 @@ class FakeImap {
   }
   async search(query: any) {
     const all = this.uids(this.current).sort((a, b) => a - b);
-    if (query.header) {
-      if (this.failHeaderSearch) throw new Error('SEARCH failed');
-      return all.filter(u => this.folder(this.current).get(u).messageId === query.header['message-id']);
-    }
     return query.uid ? all.filter(u => u >= parseInt(query.uid, 10)) : all;
   }
   async fetchOne(uid: string) {
@@ -55,6 +52,7 @@ class FakeImap {
   async mailboxSubscribe() { }
   async messageMove(uid: string, dest: string) {
     const move = `${this.current}>${dest}`;
+    if (this.throwMoves.has(move)) throw new Error('connection lost');
     if (this.failMoves.has(move)) return false;
     const src = this.folder(this.current);
     const envelope = src.get(Number(uid));
@@ -72,7 +70,6 @@ const envelope = {
   messageId: '<m1@example.com>', subject: 'Hello', date: new Date('2026-01-01T10:00:00Z'),
   from: [{ name: 'Alice', address: 'alice@example.com' }], to: [{ address: 'me@example.com' }],
 };
-const noMessageId = { subject: 'Hello', from: envelope.from, to: envelope.to };
 
 let imap: FakeImap;
 let decision: FilterDecision;
@@ -87,6 +84,7 @@ function makeLoop(webhookUrl = 'http://hook.test/events') {
     pollTimer: null,
     stopped: false,
     knownFolders: new Set<string>(),
+    uidMapWarned: false,
   };
 }
 
@@ -157,56 +155,40 @@ describe('scanner webhook events', () => {
     expect(events).toHaveLength(0);
   });
 
-  test('no mapping but a Message-ID: found by SEARCH, recorded as scanned, exactly one event over many polls', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    await polls(makeLoop(), 4);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ folder: 'INBOX', uid: 2, uidValidity: UV });
-    expect(scans.get(`INBOX/2/${UV}`)).toBe('pass');
-    expect(imap.uids('INBOX')).toEqual([2]);
+  test.each([
+    ['both maps missing', ['INBOX>Incoming', 'Incoming>INBOX']],
+    ['only the bounce-out map missing', ['INBOX>Incoming']],
+    ['only the bounce-back map missing', ['Incoming>INBOX']],
+  ])('%s: no event, one warning across several polls', async (_name, moves) => {
+    const warn = spyOn(logger, 'warn').mockImplementation(() => { });
+    try {
+      moves.forEach(m => imap.noMapMoves.add(m));
+      imap.add('INBOX', envelope);
+      await polls(makeLoop(), 3);
+      expect(events).toHaveLength(0);
+      expect(warn.mock.calls.filter(c => String(c[1]).includes('no UID map'))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
-  test.each(['INBOX>Incoming', 'Incoming>INBOX'])('only the %s move without mapping: still exactly one event with the UID', async move => {
-    imap.noMapMoves.add(move);
-    imap.add('INBOX', envelope);
-    await polls(makeLoop(), 3);
-    expect(events).toHaveLength(1);
-    expect(events[0].uid).toBe(2);
+  test('missing maps without a webhook: no warning', async () => {
+    const warn = spyOn(logger, 'warn').mockImplementation(() => { });
+    try {
+      imap.withUidMap = false;
+      imap.add('INBOX', envelope);
+      await scanNewMessages(makeLoop(''));
+      expect(warn.mock.calls.filter(c => String(c[1]).includes('no UID map'))).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
-  test('no mapping and no Message-ID: at least one event, uid null', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', noMessageId);
-    await polls(makeLoop(), 3);
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events[0]).toMatchObject({ folder: 'INBOX', uid: null, uidValidity: UV, messageId: null });
-  });
-
-  test('no mapping and an ambiguous SEARCH (same Message-ID twice in INBOX): uid null, nothing lost', async () => {
-    imap.withUidMap = false;
-    imap.add('INBOX', envelope);
-    imap.afterMove = move => { if (move === 'INBOX>Incoming') imap.add('INBOX', envelope); }; // identical arrival
-    const loop = makeLoop();
-    await polls(loop, 1);
-    imap.afterMove = undefined;
-    await polls(loop, 2);
-    expect(events[0].uid).toBeNull();
-    expect(events.length).toBeGreaterThanOrEqual(2); // original and the distinct arrival
-  });
-
-  test('no mapping and the SEARCH fails: at least one event, uid null', async () => {
-    imap.withUidMap = false;
-    imap.failHeaderSearch = true;
-    imap.add('INBOX', envelope);
-    await polls(makeLoop(), 2);
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events[0].uid).toBeNull();
-  });
-
-  test.each([true, false])('bounce-back refused by the server (uid map: %p): no event, message still in Incoming', async withMap => {
-    imap.withUidMap = withMap;
-    imap.failMoves.add('Incoming>INBOX');
+  test.each([
+    ['refused (false)', 'failMoves'],
+    ['throws', 'throwMoves'],
+  ] as const)('bounce-back %s: no event, message stays in Incoming', async (_name, kind) => {
+    imap[kind].add('Incoming>INBOX');
     imap.add('INBOX', envelope);
     await scanNewMessages(makeLoop());
     expect(events).toHaveLength(0);
@@ -214,12 +196,28 @@ describe('scanner webhook events', () => {
     expect(imap.uids('INBOX')).toEqual([]);
   });
 
-  test('bounce-out refused by the server: announced once under its original INBOX UID', async () => {
+  test('bounce-out refused (false): message is still in INBOX, one event with its original UID', async () => {
     imap.failMoves.add('INBOX>Incoming');
     imap.add('INBOX', envelope);
     await polls(makeLoop(), 2);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ folder: 'INBOX', uid: 1, uidValidity: UV });
     expect(imap.uids('INBOX')).toEqual([1]);
+  });
+
+  test('bounce-out throws: no event', async () => {
+    imap.throwMoves.add('INBOX>Incoming');
+    imap.add('INBOX', envelope);
+    await scanNewMessages(makeLoop());
+    expect(events).toHaveLength(0);
+  });
+
+  test('pass with move_to and no UID map: one event with uid null', async () => {
+    decision.move_to = 'Work';
+    imap.withUidMap = false;
+    imap.add('INBOX', envelope);
+    await scanNewMessages(makeLoop());
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ folder: 'Work', uid: null, uidValidity: UV });
   });
 });

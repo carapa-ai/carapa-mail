@@ -59,6 +59,8 @@ interface ScannerLoop {
   pollTimer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
   knownFolders: Set<string>;
+  /** The "server returned no UID map" warning is logged once per account and process. */
+  uidMapWarned: boolean;
 }
 
 function createClient(account: Account): ImapFlow {
@@ -107,6 +109,13 @@ function fireWebhook(loop: ScannerLoop, meta: WebhookMeta, folder: string, uid: 
   const account = getAccountById(loop.account.id) ?? loop.account;
   if (!account.webhookUrl) return;
   scannerDeps.notifyWebhook(account, { ...meta, folder, uid, uidValidity });
+}
+
+/** Without UID maps for both bounce moves the final UID is unknown: no webhook, one warning per account. */
+function skipWithoutUidMap(loop: ScannerLoop): void {
+  if (loop.uidMapWarned || !(getAccountById(loop.account.id) ?? loop.account).webhookUrl) return;
+  loop.uidMapWarned = true;
+  logger.warn('scanner', `[${loop.account.id}] server returned no UID map; webhook skipped`);
 }
 
 /**
@@ -361,19 +370,22 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     if (bouncePending.length > 0) {
       for (const uid of bouncePending) {
         const hook = hooks.get(uid)!;
-        let out: CopyResponseObject | false = false;
         try {
           // imapflow resolves false (does not throw) when the server refuses the MOVE
-          out = await client.messageMove(String(uid), INCOMING_FOLDER, { uid: true }) as CopyResponseObject | false;
+          const out = await client.messageMove(String(uid), INCOMING_FOLDER, { uid: true }) as CopyResponseObject | false;
+          if (!out) {
+            // The message verifiably never left INBOX: it is final there under its original UID
+            hooks.delete(uid);
+            fireWebhook(loop, hook.meta, FOLDER, uid, uidValidity);
+          } else if (out.uidMap?.get(uid)) {
+            hook.incomingUid = out.uidMap.get(uid);
+          } else {
+            hooks.delete(uid);
+            skipWithoutUidMap(loop);
+          }
         } catch (e: any) {
-          logger.error('scanner', `[${account.id}] Bounce-out failed uid=${uid}: ${e.message}`);
-        }
-        if (out) {
-          hook.incomingUid = out.uidMap?.get(uid);
-        } else {
-          // The message never left INBOX: it is final there under its original UID
           hooks.delete(uid);
-          fireWebhook(loop, hook.meta, FOLDER, uid, uidValidity);
+          logger.error('scanner', `[${account.id}] Bounce-out failed uid=${uid}: ${e.message}`);
         }
       }
     }
@@ -385,12 +397,6 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
   if (bouncePending.length > 0) {
     const hookByIncomingUid = new Map<number, WebhookMeta>();
     for (const h of hooks.values()) if (h.incomingUid) hookByIncomingUid.set(h.incomingUid, h.meta);
-    // Moved out without a UID mapping: can only be announced (uid null) once the bounce-back is complete
-    const unmapped = [...hooks.values()].filter(h => !h.incomingUid).map(h => h.meta);
-    // Moved back successfully but the new INBOX UID is not known from the MOVE reply
-    const unresolved: WebhookMeta[] = [];
-    let bounceBackFailed = false;
-    let movedBack = 0;
     let incomingLock;
     try {
       incomingLock = await client.getMailboxLock(INCOMING_FOLDER);
@@ -405,11 +411,9 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
           const moveResult = await client.messageMove(String(uid), FOLDER, { uid: true }) as CopyResponseObject | false;
           if (!moveResult) {
             // imapflow resolves false when the server refuses the MOVE: the message is still in Incoming
-            bounceBackFailed = true;
             logger.error('scanner', `[${account.id}] Bounce-back refused for uid=${uid}`);
             continue;
           }
-          movedBack++;
 
           // Record scan with the new INBOX UID so the interceptor and scanner skip it
           if (moveResult.uidMap) {
@@ -424,23 +428,13 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
           const meta = hookByIncomingUid.get(uid);
           if (meta) {
             const newUid = moveResult.uidMap?.get(uid);
-            if (newUid) {
-              const destUv = moveResult.uidValidity ? Number(moveResult.uidValidity) : meta.inboxUidValidity;
-              fireWebhook(loop, meta, FOLDER, newUid, destUv);
-            } else {
-              unresolved.push(meta);
-            }
+            if (newUid) fireWebhook(loop, meta, FOLDER, newUid, moveResult.uidValidity ? Number(moveResult.uidValidity) : meta.inboxUidValidity);
+            else skipWithoutUidMap(loop);
           }
         } catch (e: any) {
-          bounceBackFailed = true;
           logger.error('scanner', `[${account.id}] Bounce-back failed uid=${uid}: ${e.message}`);
         }
       }
-
-      // Moved out without a UID mapping the individual messages cannot be matched: treat them as
-      // moved back only when every message in Incoming was moved back and there were at least as many
-      // as we moved out. Otherwise nothing is sent now.
-      if (!bounceBackFailed && movedBack >= unmapped.length) unresolved.push(...unmapped);
 
       if (incomingUids.length > 0) {
         logger.info('scanner', `[${account.id}] Bounced ${incomingUids.length} message(s) back to INBOX with fresh UIDs`);
@@ -448,40 +442,6 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     } finally {
       incomingLock.release();
     }
-
-    if (unresolved.length > 0) await announceUnresolved(loop, unresolved);
-  }
-}
-
-/**
- * Announce messages that were bounced back to INBOX without a reported new UID. With a Message-ID,
- * ask the server (SEARCH HEADER) for it: exactly one hit is the message, so record it as scanned and
- * send its UID. Otherwise send the event with uid null; the scanner may then see the message again
- * and announce it a second time (receivers dedupe by message_id).
- */
-async function announceUnresolved(loop: ScannerLoop, metas: WebhookMeta[]): Promise<void> {
-  const { client, account } = loop;
-  const found = new Map<WebhookMeta, { uid: number; uidValidity: number }>();
-  let lock;
-  try {
-    lock = await client!.getMailboxLock(FOLDER);
-    const uidValidity = Number(client!.mailbox ? client!.mailbox.uidValidity : 0);
-    for (const meta of metas) {
-      if (!meta.messageId) continue;
-      const hits = await client!.search({ header: { 'message-id': meta.messageId } }, { uid: true });
-      if (Array.isArray(hits) && hits.length === 1 && uidValidity) {
-        await scannerDeps.recordScan(FOLDER, hits[0], uidValidity, 'pass', 'UID refresh after scan', 'inbound', account.id);
-        found.set(meta, { uid: hits[0], uidValidity });
-      }
-    }
-  } catch (e: any) {
-    logger.warn('scanner', `[${account.id}] Could not look up bounced message(s) in INBOX: ${e.message}`);
-  } finally {
-    lock?.release();
-  }
-  for (const meta of metas) {
-    const hit = found.get(meta);
-    fireWebhook(loop, meta, FOLDER, hit?.uid ?? null, hit?.uidValidity ?? meta.inboxUidValidity);
   }
 }
 
@@ -544,6 +504,7 @@ export async function startInboundScanner(): Promise<{ stop: () => void }> {
       pollTimer: null,
       stopped: false,
       knownFolders: new Set(),
+      uidMapWarned: false,
     };
     loops.push(loop);
 
