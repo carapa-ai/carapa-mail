@@ -77,7 +77,8 @@ function makeLoop(webhookUrl = 'http://hook.test/events') {
     pollTimer: null,
     stopped: false,
     knownFolders: new Set<string>(),
-    announced: new Set<string>(),
+    rebounceExpected: new Map<string, number>(),
+    rebounceNext: new Map<string, number>(),
   };
 }
 
@@ -154,6 +155,48 @@ describe('scanner webhook events', () => {
     await scanNewMessages(loop);
     expect(imap.uids('INBOX')).toEqual([3]);
     expect(events).toHaveLength(1);
+  });
+
+  test('no UID mapping, more messages than any cache could hold: each announced exactly once across polls', async () => {
+    imap.withUidMap = false;
+    const N = 1001;
+    for (let i = 0; i < N; i++) imap.add('INBOX', { ...envelope, messageId: `<m${i}@example.com>` });
+    const loop = makeLoop();
+    for (let poll = 0; poll < 3; poll++) await scanNewMessages(loop);
+    expect(events).toHaveLength(N);
+    expect(new Set(events.map(e => e.messageId)).size).toBe(N);
+  });
+
+  test('separate arrivals with identical envelopes and no Message-ID are each announced (UID mapping)', async () => {
+    const bare = { subject: 'Hello', from: envelope.from, to: envelope.to };
+    imap.add('INBOX', bare);
+    imap.add('INBOX', bare);
+    await scanNewMessages(makeLoop());
+    expect(events).toHaveLength(2);
+    expect(events.map(e => e.uid).sort()).toEqual([3, 4]);
+  });
+
+  test('identical envelopes without Message-ID and without UID mapping: one event per message, none on re-scan', async () => {
+    imap.withUidMap = false;
+    const bare = { subject: 'Hello', from: envelope.from, to: envelope.to };
+    imap.add('INBOX', bare);
+    imap.add('INBOX', bare);
+    const loop = makeLoop();
+    await scanNewMessages(loop);
+    await scanNewMessages(loop);
+    expect(events).toHaveLength(2);
+  });
+
+  test('a message that stops coming back is forgotten (a later identical arrival is announced)', async () => {
+    imap.withUidMap = false;
+    imap.add('INBOX', envelope);
+    const loop = makeLoop();
+    await scanNewMessages(loop);
+    imap.folder('INBOX').clear(); // user deleted it: no re-arrival in the next poll
+    await scanNewMessages(loop);
+    imap.add('INBOX', envelope); // same Message-ID delivered again later
+    await scanNewMessages(loop);
+    expect(events).toHaveLength(2);
   });
 
   test.each([true, false])('bounce-back refused by the server (uid map: %p): no event, message still in Incoming', async withMap => {
