@@ -8,6 +8,7 @@ import { simpleParser } from 'mailparser';
 import { parseHeaders, SECURITY_HEADERS } from '../email/parser.js';
 import { htmlToText } from '../email/html-text.js';
 import { logger } from '../logger.js';
+import { imapCompressionOptions } from '../imap-options.js';
 import { deleteSenderWithClient } from './delete-sender.js';
 
 
@@ -27,6 +28,7 @@ function createClient(account: Account, pooled = true): ImapFlow {
       pass: account.imap.pass,
     },
     logger: false,
+    ...imapCompressionOptions(account.imap.host),
     disableAutoIdle: true,
     ...(pooled ? {} : { connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 15_000 }),
     tls: {

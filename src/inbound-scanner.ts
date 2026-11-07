@@ -17,6 +17,7 @@ import type { FilterDecision, EmailSummary } from './types.js';
 import { randomUUID } from 'crypto';
 import { logger } from './logger.js';
 import { notifyWebhook, type WebhookMessage } from './webhook.js';
+import { imapCompressionOptions } from './imap-options.js';
 
 /** Collaborators with side effects (DB, AI filter, webhook); replaced in tests. */
 export const scannerDeps = {
@@ -70,6 +71,7 @@ function createClient(account: Account): ImapFlow {
     secure: true,
     auth: { user: account.imap.user, pass: account.imap.pass },
     logger: false,
+    ...imapCompressionOptions(account.imap.host),
   });
   client.on('error', (err: Error) => {
     logger.error('scanner', `[${account.id}] IMAP error: ${err.message}`);

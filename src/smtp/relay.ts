@@ -5,9 +5,10 @@ import nodemailer from 'nodemailer';
 import { getAllAccounts, type Account } from '../accounts.js';
 
 // Per-account transporter pool
-const transporters = new Map<string, nodemailer.Transporter>();
+type Transporter = ReturnType<typeof nodemailer.createTransport>;
+const transporters = new Map<string, Transporter>();
 
-function getTransporter(account: Account): nodemailer.Transporter {
+function getTransporter(account: Account): Transporter {
   let t = transporters.get(account.id);
   if (!t) {
     t = nodemailer.createTransport({
