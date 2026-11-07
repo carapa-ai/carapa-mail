@@ -19,6 +19,7 @@ class FakeImap {
   withUidMap = true;
   failMoves = new Set<string>(); // "From>To"
   afterMove?: (move: string) => void; // simulates mail arriving while the scanner works
+  noKeywords = false; // server refuses custom keywords
   noMapMoves = new Set<string>(); // "From>To": succeeds but reports no COPYUID mapping
 
   folder(name: string) {
@@ -28,7 +29,7 @@ class FakeImap {
   add(name: string, envelope: any): number {
     const uid = this.nextUid.get(name) ?? 1;
     this.nextUid.set(name, uid + 1);
-    this.folder(name).set(uid, envelope);
+    this.folder(name).set(uid, { envelope, flags: new Set<string>() });
     return uid;
   }
   uids(name: string) { return [...this.folder(name).keys()]; }
@@ -40,17 +41,21 @@ class FakeImap {
   }
   async search(query: any) {
     const all = this.uids(this.current).sort((a, b) => a - b);
+    if (query.keyword) return all.filter(u => this.folder(this.current).get(u).flags.has(query.keyword));
     return query.uid ? all.filter(u => u >= parseInt(query.uid, 10)) : all;
   }
   async fetchOne(uid: string) {
-    const envelope = this.folder(this.current).get(Number(uid));
-    return envelope && { uid: Number(uid), envelope, flags: new Set() };
+    const m = this.folder(this.current).get(Number(uid));
+    return m && { uid: Number(uid), envelope: m.envelope, flags: new Set(m.flags) };
   }
-  async *fetch(range: string) {
-    const from = parseInt(range, 10);
-    for (const uid of this.uids(this.current).sort((a, b) => a - b)) {
-      if (uid >= from) yield { uid, envelope: this.folder(this.current).get(uid) };
-    }
+  async messageFlagsAdd(uid: string, flags: string[]) {
+    if (this.noKeywords) return false;
+    flags.forEach(f => this.folder(this.current).get(Number(uid)).flags.add(f));
+    return true;
+  }
+  async messageFlagsRemove(uid: string, flags: string[]) {
+    flags.forEach(f => this.folder(this.current).get(Number(uid))?.flags.delete(f));
+    return true;
   }
   async mailboxCreate() { }
   async mailboxSubscribe() { }
@@ -58,9 +63,10 @@ class FakeImap {
     const move = `${this.current}>${dest}`;
     if (this.failMoves.has(move)) return false;
     const src = this.folder(this.current);
-    const envelope = src.get(Number(uid));
+    const moved = src.get(Number(uid));
     src.delete(Number(uid));
-    const newUid = this.add(dest, envelope);
+    const newUid = this.add(dest, moved.envelope);
+    this.folder(dest).get(newUid).flags = moved.flags; // flags travel with the message
     this.afterMove?.(move);
     return {
       path: this.current, destination: dest, uidValidity: BigInt(UV),
@@ -208,30 +214,60 @@ describe('scanner webhook events', () => {
     expect(events).toHaveLength(2);
   });
 
-  test('identical message arriving during an unmapped bounce is announced even if the bounced one is deleted', async () => {
+  test('identical arrival during an unmapped bounce, bounced original deleted before tracking: both announced', async () => {
     imap.withUidMap = false;
     imap.add('INBOX', envelope);
-    // a distinct arrival with the same envelope lands (uid 2) before the original is bounced back (uid 3)
-    imap.afterMove = move => { if (move === 'INBOX>Incoming') imap.add('INBOX', envelope); };
+    // a distinct arrival with the same envelope lands (uid 2) while the original is out (it returns as uid 3)
+    imap.afterMove = move => {
+      if (move === 'INBOX>Incoming') imap.add('INBOX', envelope);
+      if (move === 'Incoming>INBOX') imap.folder('INBOX').delete(3); // user deletes the original at once
+    };
     const loop = makeLoop();
     await scanNewMessages(loop);
     expect(events).toHaveLength(1);
-    expect(imap.uids('INBOX')).toEqual([2, 3]);
+    expect(imap.uids('INBOX')).toEqual([2]);
     imap.afterMove = undefined;
-    imap.folder('INBOX').delete(3);
     await scanNewMessages(loop);
     expect(events).toHaveLength(2);
   });
 
-  test('identical message arriving during an unmapped bounce: never fewer events than messages', async () => {
+  test('identical arrival during an unmapped bounce, nothing deleted: exactly one event each', async () => {
     imap.withUidMap = false;
     imap.add('INBOX', envelope);
     imap.afterMove = move => { if (move === 'INBOX>Incoming') imap.add('INBOX', envelope); };
     const loop = makeLoop();
     await scanNewMessages(loop);
+    expect(imap.uids('INBOX')).toEqual([2, 3]);
     imap.afterMove = undefined;
     await scanNewMessages(loop);
-    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events).toHaveLength(2);
+    // the arrival (uid 2) is announced by the second poll, the returned original (uid 3) is not repeated
+    await scanNewMessages(loop);
+    await scanNewMessages(loop);
+    expect(events).toHaveLength(2);
+  });
+
+  test('bounce keywords are removed again, and accounts without webhook are not touched', async () => {
+    imap.withUidMap = false;
+    imap.add('INBOX', envelope);
+    await scanNewMessages(makeLoop());
+    for (const m of imap.folder('INBOX').values()) expect([...m.flags]).toEqual([]);
+
+    const noHook = new FakeImap();
+    imap = noHook;
+    noHook.add('INBOX', envelope);
+    let flagged = false;
+    noHook.messageFlagsAdd = async () => { flagged = true; return true; };
+    await scanNewMessages(makeLoop(''));
+    expect(flagged).toBe(false);
+  });
+
+  test('server refusing keywords: still one event per message in the first poll', async () => {
+    imap.withUidMap = false;
+    imap.noKeywords = true;
+    imap.add('INBOX', envelope);
+    await scanNewMessages(makeLoop());
+    expect(events).toHaveLength(1);
   });
 
   test('outbound move without UID mapping but recorded bounce-back: an identical later arrival is announced', async () => {

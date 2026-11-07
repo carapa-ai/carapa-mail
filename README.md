@@ -347,7 +347,7 @@ Each account can have a webhook (`webhookUrl`, write-only `webhookToken`; the AP
 {"type":"webhook_received","timestamp":"2026-01-01T12:00:00.000Z","payload":{"source":"carapa-mail","event":"mail.received","account":"me@example.com","account_id":"me","message_id":"<abc@example.com>","folder":"INBOX","uid":123,"uid_validity":456,"from":"Alice <alice@example.com>","subject":"Hello","date":"2026-01-01T11:59:00.000Z","categories":[]}}
 ```
 
-`folder`/`uid` are the message's final location; `uid` is `null` when the IMAP server does not report the new UID. The subject is cut to 300 characters.
+`folder`/`uid` are the message's final location; `uid` is `null` when the IMAP server does not report the new UID. The subject is cut to 300 characters. For accounts with a webhook the scanner briefly sets a random `$cm…` IMAP keyword on each message it bounces to refresh its UID and removes it right after; this is how a message that comes back without a UID mapping is recognised and not announced twice (servers that refuse custom keywords may then announce such a message again).
 
 Delivery never blocks or changes scanning. A response with status 2xx counts as delivered; 3xx (redirects are not followed), 4xx, 5xx, a 10 s timeout or a network error is a failure. A failed delivery is retried after about 2 s and 10 s: **at most 3 attempts**, in memory only. After the last failure carapa-mail writes one warning log and one audit-log entry (direction `webhook`). A restart during retries loses that notification, and a receiver that accepted but timed out may get a duplicate, so receivers should dedupe by `message_id`.
 
