@@ -415,6 +415,9 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
     const rescannable: WebhookMeta[] = [];
     let bounceBackFailed = false;
     let movedBack = 0;
+    // Moves of messages we cannot pair with a hook (outbound move had no UID mapping): how many, how many recorded
+    let unlinkedMoves = 0;
+    let unlinkedRecorded = 0;
     let incomingLock;
     try {
       incomingLock = await client.getMailboxLock(INCOMING_FOLDER);
@@ -448,7 +451,10 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
 
           // uid chain: original → Incoming (hookByIncomingUid) → INBOX (newUid)
           const meta = hookByIncomingUid.get(uid);
-          if (meta) {
+          if (!meta) {
+            unlinkedMoves++;
+            if (recorded) unlinkedRecorded++;
+          } else {
             const newUid = moveResult.uidMap?.get(uid);
             const destUv = moveResult.uidValidity ? Number(moveResult.uidValidity) : meta.inboxUidValidity;
             fireWebhook(loop, meta, FOLDER, newUid ?? null, newUid ? destUv : meta.inboxUidValidity);
@@ -463,10 +469,12 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
       // Without a UID mapping the individual messages cannot be matched: announce them only when
       // every message in Incoming was moved back and there were at least as many as we moved out.
       const confirmed = !bounceBackFailed && movedBack >= unmapped.length;
+      // Only when everything in Incoming was one of these messages and none got a recorded UID is it
+      // certain that all of them come back unrecorded (and so must not be announced again).
+      const provable = !bounceBackFailed && unlinkedMoves === unmapped.length && unlinkedRecorded === 0;
       for (const meta of unmapped) {
         if (confirmed) fireWebhook(loop, meta, FOLDER, null, meta.inboxUidValidity);
-        // Announced now or earlier: either way a re-scan must not announce it again
-        if (confirmed || meta.rearrival) rescannable.push(meta);
+        if (provable) rescannable.push(meta);
       }
 
       if (incomingUids.length > 0) {
@@ -486,10 +494,11 @@ export async function scanNewMessages(loop: ScannerLoop): Promise<void> {
 
 /**
  * After a bounce whose new INBOX UIDs were not recorded: those messages are scanned again in the
- * next poll. Find their actual UIDs now (INBOX UIDs from `fromUid` on that are not recorded as
- * scanned) and pair them with the bounced messages by envelope, so only these UIDs, not any later
- * message with similar metadata, are treated as re-arrivals. A message that is gone or replaced by
- * the next poll simply never matches.
+ * next poll and must not be announced again. Their new UIDs are not known, so look at the INBOX UIDs
+ * from `fromUid` on that are not recorded as scanned, grouped by envelope. A group is only taken as
+ * the bounced message(s) when it has exactly as many members as bounced messages with that
+ * envelope; if there are more (a distinct message with the same envelope arrived meanwhile) it is
+ * ambiguous and nothing is marked: a repeated event is possible there, a lost one is not.
  */
 async function trackRearrivals(loop: ScannerLoop, bounced: WebhookMeta[], fromUid: number): Promise<void> {
   const { client, account } = loop;
@@ -504,11 +513,13 @@ async function trackRearrivals(loop: ScannerLoop, bounced: WebhookMeta[], fromUi
     for await (const m of client.fetch(`${fromUid}:*`, { envelope: true, uid: true }, { uid: true })) {
       if (m.uid >= fromUid) arrived.push({ uid: m.uid, key: envelopeKey(m.envelope) });
     }
-    for (const { uid, key } of arrived.sort((a, b) => a.uid - b.uid)) {
-      const left = pending.get(key) ?? 0;
-      if (left === 0 || (await scannerDeps.getScan(FOLDER, uid, uidValidity, 'inbound', account.id))?.action === 'pass') continue;
-      pending.set(key, left - 1);
-      loop.rearrivalsNext.add(`${uidValidity}:${uid}`);
+    const candidates = new Map<string, number[]>();
+    for (const { uid, key } of arrived) {
+      if ((await scannerDeps.getScan(FOLDER, uid, uidValidity, 'inbound', account.id))?.action === 'pass') continue;
+      (candidates.get(key) ?? candidates.set(key, []).get(key)!).push(uid);
+    }
+    for (const [key, uids] of candidates) {
+      if (uids.length === pending.get(key)) for (const uid of uids) loop.rearrivalsNext.add(`${uidValidity}:${uid}`);
     }
   } finally {
     lock.release();
