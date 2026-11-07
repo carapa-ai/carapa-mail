@@ -154,7 +154,7 @@ Each account card shows IMAP/SMTP server info, permission badges, and action but
 - **Email address** and **CarapaMail password** — credentials for mail client authentication
 - **IMAP / SMTP** — upstream server host, port, username, and password (encrypted at rest)
 - **Security** — STARTTLS, TLS, or None for the SMTP connection; **Strict TLS** toggle for upstream certificate verification
-- **Permissions** — toggle Inbound (IMAP scanning), Outbound (SMTP relay), MCP read, and MCP send independently
+- **Permissions** — toggle Inbound (IMAP scanning), Outbound (SMTP relay), MCP read, MCP send, MCP delete, and MCP: save drafts independently (send, delete and drafts are off by default; draft permission is separate from send)
 - **MCP Token** — generate or set a bearer token for MCP client access
 - **Webhook** — optional URL that receives a [JSON event](#webhooks) for each new inbound mail that passed the filter, plus a write-only bearer token (stored encrypted, never shown again; tick *Remove token* to clear it). Requires `WEBHOOK_ALLOWED_HOSTS`; an empty URL turns the webhook off
 
@@ -191,6 +191,7 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | API base URL. Override to use a local proxy or alternative endpoint |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | Model for filtering. Haiku is recommended for low latency and cost |
 | `CARAPA_MAIL_ENCRYPTION_KEY` | (auto-generated) | 32-byte hex key for AES-256-GCM password encryption. If not set, a key is generated at `store/.encryption-key` (mode 0600). **Back this up** — if lost, all stored passwords are unrecoverable |
+| `DRAFTS_FOLDER` | `Drafts` | Folder `carapamail_save_draft` uses when the account has no `\Drafts` special-use folder; created if missing |
 | `FILTER_THINKING` | `auto` | Whether the filter sends `thinking: disabled` to the LLM. `auto` = only on anthropic.com; `disabled` = always (use for local/proxy backends that default to extended thinking and are slow); `default` = never |
 | `FILTER_CONFIDENCE_THRESHOLD` | `0.7` | Below this confidence score, quarantine instead of hard-reject |
 | `FILTER_TIMEOUT` | `30000` | AI API call timeout (ms). Local models need more time than cloud APIs |
@@ -299,12 +300,13 @@ MCP clients must authenticate with `Authorization: Bearer <token>`. The token is
 
 ### Access control
 
-Each account has two MCP permission flags (configurable in the setup UI):
+Each account has MCP permission flags (configurable in the setup UI):
 
 - **MCP read** — allows listing folders, reading emails, searching, deleting, and moving messages
 - **MCP send** — allows composing and sending emails through the account
+- **MCP: save drafts** — allows saving a mail (new or reply) in the account's Drafts folder without sending it. Off by default; independent of **MCP send** (neither grants the other)
 
-A token grants access only to accounts where it is set. Within those accounts, operations are further gated by the read/send flags.
+A token grants access only to accounts where it is set. Within those accounts, operations are further gated by the per-account flags.
 
 ### Available tools
 
@@ -317,6 +319,7 @@ A token grants access only to accounts where it is set. Within those accounts, o
 | `carapamail_download_attachment` | Get a short-lived download link for one attachment (runs the same security gate as read) |
 | `carapamail_search` | Search emails with field/date filters (paginated) |
 | `carapamail_send` | Compose and send an email (goes through outbound filter) |
+| `carapamail_save_draft` | Save a draft (new mail or reply, same arguments as `carapamail_send`) in the account's Drafts folder. Nothing is sent and the outbound filter is not involved; the user reviews and sends it from their mail client. Appended with `\Draft` + `\Seen` to the `\Drafts` special-use folder, else `DRAFTS_FOLDER` (created if missing). Returns `{ folder, uid, messageId }` (`uid` is `null` when the server does not report APPENDUID) |
 | `carapamail_delete` | Delete emails by UID (bulk) |
 | `carapamail_move` | Move emails to another folder (bulk) |
 | `carapamail_stats` | Get filtering statistics |

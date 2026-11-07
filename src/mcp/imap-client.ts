@@ -40,7 +40,18 @@ function createClient(account: Account, pooled = true): ImapFlow {
   return client;
 }
 
-export type McpMode = 'receive' | 'send' | 'delete';
+export type McpMode = 'receive' | 'send' | 'delete' | 'draft';
+
+const MODE_FLAG = {
+  receive: 'mcpReceiveEnabled',
+  send: 'mcpSendEnabled',
+  delete: 'mcpDeleteEnabled',
+  draft: 'mcpDraftEnabled',
+} as const satisfies Record<McpMode, keyof Account>;
+
+function modeAllowed(account: Account, mode: McpMode): boolean {
+  return account[MODE_FLAG[mode]];
+}
 
 /**
  * Resolve an account identifier (ID or email) to an Account.
@@ -50,14 +61,11 @@ export type McpMode = 'receive' | 'send' | 'delete';
 export function resolveAccount(accountIdOrEmail?: string, mode?: McpMode): Account | undefined {
   if (!accountIdOrEmail) {
     if (!mode) return getAllAccounts()[0];
-    return getAllAccounts().find(a =>
-      mode === 'send' ? a.mcpSendEnabled : mode === 'delete' ? a.mcpDeleteEnabled : a.mcpReceiveEnabled,
-    );
+    return getAllAccounts().find(a => modeAllowed(a, mode));
   }
   const account = getAccountById(accountIdOrEmail) || getAccountByEmail(accountIdOrEmail);
   if (!account || !mode) return account;
-  const allowed = mode === 'send' ? account.mcpSendEnabled : mode === 'delete' ? account.mcpDeleteEnabled : account.mcpReceiveEnabled;
-  if (!allowed) return undefined;
+  if (!modeAllowed(account, mode)) return undefined;
   return account;
 }
 
@@ -377,6 +385,26 @@ export async function markMessagesRead(folder: string, uids: number[], seen: boo
   } finally {
     lock.release();
   }
+}
+
+/**
+ * APPEND a raw RFC822 message to the account's Drafts folder (special-use `\\Drafts`,
+ * else `fallbackFolder`, created when missing) flagged `\\Draft \\Seen`.
+ */
+export async function appendDraft(
+  raw: Buffer,
+  accountId: string | undefined,
+  fallbackFolder: string,
+  clientForAccount: typeof getClient = getClient,
+): Promise<{ folder: string; uid: number | null }> {
+  const c = await clientForAccount(accountId);
+  const boxes = await c.list();
+  const special = boxes.find(m => m.specialUse === '\\Drafts' && !m.flags.has('\\Noselect'));
+  const folder = special?.path ?? fallbackFolder;
+  if (!special && !boxes.some(m => m.path === folder)) await c.mailboxCreate(folder);
+  const res = await c.append(folder, raw, ['\\Draft', '\\Seen']);
+  if (!res) throw new Error('Could not save draft');
+  return { folder: res.destination || folder, uid: res.uid ?? null };
 }
 
 /** Sanitize body text for safe delivery to agents. Call after AI filter has inspected the raw text. */

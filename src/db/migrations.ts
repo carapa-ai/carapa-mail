@@ -199,6 +199,16 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 14,
+    description: 'Add mcp_draft_enabled column to accounts',
+    up: async (adapter, dialect) => {
+      const ifNotExists = dialect === 'postgres' ? ' IF NOT EXISTS' : '';
+      try {
+        await adapter.exec(`ALTER TABLE accounts ADD COLUMN${ifNotExists} mcp_draft_enabled INTEGER NOT NULL DEFAULT 0;`);
+      } catch { }
+    },
+  },
 ];
 
 export async function runMigrations(adapter: DbAdapter, dialect: Dialect): Promise<void> {

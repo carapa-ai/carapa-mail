@@ -93,6 +93,7 @@ export function getCreateTablesSql(dialect: Dialect): string {
       mcp_receive_enabled INTEGER NOT NULL DEFAULT 1,
       mcp_send_enabled INTEGER NOT NULL DEFAULT 0,
       mcp_delete_enabled INTEGER NOT NULL DEFAULT 0,
+      mcp_draft_enabled INTEGER NOT NULL DEFAULT 0,
       custom_inbound_prompt TEXT NOT NULL DEFAULT '',
       custom_outbound_prompt TEXT NOT NULL DEFAULT '',
       custom_agent_prompt TEXT NOT NULL DEFAULT '',

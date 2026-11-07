@@ -42,6 +42,7 @@ export interface Account {
   mcpReceiveEnabled: boolean;
   mcpSendEnabled: boolean;
   mcpDeleteEnabled: boolean;
+  mcpDraftEnabled: boolean;
   customInboundPrompt: string;
   customOutboundPrompt: string;
   customAgentPrompt: string;
@@ -96,6 +97,7 @@ function rowToAccount(row: AccountRow): Account {
     mcpReceiveEnabled: row.mcp_receive_enabled !== 0,
     mcpSendEnabled: row.mcp_send_enabled !== 0,
     mcpDeleteEnabled: row.mcp_delete_enabled !== 0,
+    mcpDraftEnabled: row.mcp_draft_enabled !== 0,
     customInboundPrompt: row.custom_inbound_prompt || '',
     customOutboundPrompt: row.custom_outbound_prompt || '',
     customAgentPrompt: row.custom_agent_prompt || '',
@@ -159,6 +161,7 @@ export interface AccountInput {
   mcpReceiveEnabled?: boolean;
   mcpSendEnabled?: boolean;
   mcpDeleteEnabled?: boolean;
+  mcpDraftEnabled?: boolean;
   customInboundPrompt?: string;
   customOutboundPrompt?: string;
   customAgentPrompt?: string;
@@ -193,6 +196,7 @@ export async function addAccount(input: AccountInput): Promise<Account> {
     mcp_receive_enabled: input.mcpReceiveEnabled !== false ? 1 : 0,
     mcp_send_enabled: input.mcpSendEnabled === true ? 1 : 0,
     mcp_delete_enabled: input.mcpDeleteEnabled === true ? 1 : 0,
+    mcp_draft_enabled: input.mcpDraftEnabled === true ? 1 : 0,
     custom_inbound_prompt: input.customInboundPrompt || '',
     custom_outbound_prompt: input.customOutboundPrompt || '',
     custom_agent_prompt: input.customAgentPrompt || '',
@@ -234,6 +238,7 @@ export async function updateAccount(id: string, input: Partial<AccountInput>): P
   if (input.mcpReceiveEnabled !== undefined) updates.mcp_receive_enabled = input.mcpReceiveEnabled ? 1 : 0;
   if (input.mcpSendEnabled !== undefined) updates.mcp_send_enabled = input.mcpSendEnabled ? 1 : 0;
   if (input.mcpDeleteEnabled !== undefined) updates.mcp_delete_enabled = input.mcpDeleteEnabled ? 1 : 0;
+  if (input.mcpDraftEnabled !== undefined) updates.mcp_draft_enabled = input.mcpDraftEnabled ? 1 : 0;
   if (input.customInboundPrompt !== undefined) updates.custom_inbound_prompt = input.customInboundPrompt;
   if (input.customOutboundPrompt !== undefined) updates.custom_outbound_prompt = input.customOutboundPrompt;
   if (input.customAgentPrompt !== undefined) updates.custom_agent_prompt = input.customAgentPrompt;

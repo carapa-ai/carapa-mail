@@ -11,7 +11,7 @@ import { withContentWarning } from '../agent/inbound-policy.js';
 import { scanAttachments } from '../email/attachment-scanner.js';
 import { relayRawMessage } from '../smtp/relay.js';
 import { getAllAccounts } from '../accounts.js';
-import { AUTO_QUARANTINE, FILTER_CONFIDENCE_THRESHOLD, ATTACHMENT_LINK_TTL_MS } from '../config.js';
+import { AUTO_QUARANTINE, FILTER_CONFIDENCE_THRESHOLD, ATTACHMENT_LINK_TTL_MS, DRAFTS_FOLDER } from '../config.js';
 import type { EmailSummary as FilterEmailSummary } from '../types.js';
 import { logger } from '../logger.js';
 import { threadingSchema } from './threading.js';
@@ -24,6 +24,7 @@ import {
   deleteMessages,
   moveMessages,
   markMessagesRead,
+  appendDraft,
   resolveAccount,
   sanitizeMessageBody,
   type McpMode,
@@ -62,7 +63,7 @@ function makeRequireAccount(allowedAccountIds: string[], resolve: typeof resolve
   return function requireAccount(accountParam: string | undefined, mode: McpMode) {
     const acc = resolve(accountParam, mode);
     if (!acc) {
-      const label = mode === 'send' ? 'MCP send' : mode === 'delete' ? 'MCP delete' : 'MCP receive';
+      const label = { send: 'MCP send', delete: 'MCP delete', draft: 'MCP draft', receive: 'MCP receive' }[mode];
       const msg = accountParam
         ? `${label} access disabled for account '${accountParam}'. Enable it in the setup UI.`
         : `No accounts with ${label} enabled.`;
@@ -73,6 +74,17 @@ function makeRequireAccount(allowedAccountIds: string[], resolve: typeof resolve
     }
     return { account: acc, err: undefined };
   };
+}
+
+/** Validation shared by carapamail_send and carapamail_save_draft; returns an error message or undefined. */
+function validateOutboundInput(args: { to: string; subject: string }): string | undefined {
+  // Prevent email header injection via CRLF in to/subject fields
+  if (/[\r\n]/.test(args.to) || /[\r\n]/.test(args.subject)) {
+    return 'Invalid input: to and subject must not contain newline characters';
+  }
+  // Basic email address format validation
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.to)) return 'Invalid recipient email address format';
+  return undefined;
 }
 
 type GateResult =
@@ -182,7 +194,13 @@ async function gateInboundMessage(folder: string, uid: number, accountId: string
  *   resolved per-request from the calling ingress so links point back through the same
  *   path the caller used. `/attachments/<token>` is appended to it.
  */
-export function registerTools(s: McpServer, allowedAccountIds: string[], attachmentBase: string, resolve: typeof resolveAccount = resolveAccount) {
+export function registerTools(
+  s: McpServer,
+  allowedAccountIds: string[],
+  attachmentBase: string,
+  resolve: typeof resolveAccount = resolveAccount,
+  draftDeps: { appendDraft: typeof appendDraft; logAudit: typeof logAudit } = { appendDraft, logAudit },
+) {
   const requireAccount = makeRequireAccount(allowedAccountIds, resolve);
   const tool = s.tool.bind(s) as (
     name: string,
@@ -198,7 +216,7 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
     async () => {
       try {
         const accounts = getAllAccounts()
-          .filter(a => allowedAccountIds.includes(a.id) && (a.mcpReceiveEnabled || a.mcpSendEnabled || a.mcpDeleteEnabled))
+          .filter(a => allowedAccountIds.includes(a.id) && (a.mcpReceiveEnabled || a.mcpSendEnabled || a.mcpDeleteEnabled || a.mcpDraftEnabled))
           .map(a => ({
             id: a.id,
             email: a.email,
@@ -207,6 +225,7 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
             mcp_receive: a.mcpReceiveEnabled,
             mcp_send: a.mcpSendEnabled,
             mcp_delete: a.mcpDeleteEnabled,
+            mcp_draft: a.mcpDraftEnabled,
           }));
         return text(accounts);
       } catch (e: any) {
@@ -403,14 +422,8 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
         const from = acc.smtp.user || acc.email;
         if (!acc.smtp.host) return error(`No SMTP host configured for account '${acc.id}'`);
 
-        // Prevent email header injection via CRLF in to/subject fields
-        if (/[\r\n]/.test(args.to) || /[\r\n]/.test(args.subject)) {
-          return error('Invalid input: to and subject must not contain newline characters');
-        }
-        // Basic email address format validation
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.to)) {
-          return error('Invalid recipient email address format');
-        }
+        const invalid = validateOutboundInput(args);
+        if (invalid) return error(invalid);
 
         const domain = from.split('@')[1] || 'localhost';
         const messageId = `<${Date.now()}.${crypto.randomUUID()}@${domain}>`;
@@ -477,6 +490,49 @@ export function registerTools(s: McpServer, allowedAccountIds: string[], attachm
         return text({ sent: true, message_id: messageId, to: args.to, from });
       } catch (e: any) {
         return error(`Failed to send: ${e.message}`);
+      }
+    },
+  );
+
+  tool(
+    'carapamail_save_draft',
+    "Save a draft in the account's Drafts folder. It is not sent; the user sends it from their mail client.",
+    {
+      to: z.string().describe('Recipient email address'),
+      subject: z.string().describe('Email subject line'),
+      body: z.string().describe('Plain text email body'),
+      html: z.string().optional().describe('Optional HTML email body'),
+      account: z.string().optional().describe('Account ID or email to save the draft in (default: first account)'),
+      ...threadingSchema,
+    },
+    async (args: { to: string; subject: string; body: string; html?: string; account?: string; inReplyTo?: string; references?: string[] }) => {
+      try {
+        const { account: acc, err } = requireAccount(args.account, 'draft');
+        if (err) return err;
+        const from = acc.smtp.user || acc.email;
+
+        const invalid = validateOutboundInput(args);
+        if (invalid) return error(invalid);
+
+        const domain = from.split('@')[1] || 'localhost';
+        const messageId = `<${Date.now()}.${crypto.randomUUID()}@${domain}>`;
+        const rawEml = await buildOutboundMessage({ ...args, from, messageId });
+
+        const startTime = Date.now();
+        const { folder, uid } = await draftDeps.appendDraft(rawEml, acc.id, DRAFTS_FOLDER);
+        await draftDeps.logAudit({
+          direction: 'outbound',
+          from_addr: from,
+          to_addr: args.to,
+          subject: args.subject,
+          decision: { action: 'draft', reason: `Draft saved to ${folder}`, confidence: 1, categories: [] },
+          latency_ms: Date.now() - startTime,
+          accountId: acc.id,
+        });
+
+        return text({ folder, uid, messageId });
+      } catch (e: any) {
+        return error(`Failed to save draft: ${e.message}`);
       }
     },
   );
