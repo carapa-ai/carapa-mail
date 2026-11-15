@@ -44,7 +44,8 @@ export function resolveEncryptionKey(opts: {
   storeKeyHex?: string | null;
   storeKeyPath?: string;
 }): ResolvedEncryptionKey {
-  const envKey = opts.envKey?.trim();
+  // The env value is validated as supplied: a whitespace-only value must throw, not fall through.
+  const envKey = opts.envKey;
   const secretKey = opts.secretKey?.trim();
   const storeKeyHex = opts.storeKeyHex == null ? null : opts.storeKeyHex.trim();
   const storePath = opts.storeKeyPath ?? `store/${KEY_FILE}`;
@@ -90,33 +91,43 @@ export function resolveEncryptionKey(opts: {
 }
 
 /**
- * Get or generate the master encryption key.
+ * Resolve the master key from the given inputs and the store directory, generating and
+ * persisting one only when nothing is configured. Does not cache.
+ * The store key file is not touched when `envKey` is set.
+ */
+export function loadEncryptionKey(opts: { storeDir: string; envKey?: string; secretKey?: string }): Buffer {
+  const keyPath = path.join(opts.storeDir, KEY_FILE);
+  const resolved = resolveEncryptionKey({
+    envKey: opts.envKey,
+    secretKey: opts.secretKey,
+    storeKeyHex: !opts.envKey && fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf-8') : null,
+    storeKeyPath: keyPath,
+  });
+  if (resolved.warning) logger.warn('crypto', resolved.warning);
+  if (resolved.key) return resolved.key;
+
+  // Auto-generate and persist
+  fs.mkdirSync(opts.storeDir, { recursive: true });
+  const key = crypto.randomBytes(32);
+  fs.writeFileSync(keyPath, key.toString('hex') + '\n', { mode: 0o600 });
+  console.log(`[crypto] Generated encryption key → ${keyPath}`);
+  return key;
+}
+
+/**
+ * Get or generate the master encryption key (cached).
  * Priority: CARAPA_MAIL_ENCRYPTION_KEY env var → Docker secret carapa_mail_encryption_key
  * (only when no store/.encryption-key exists yet) → persisted store/.encryption-key →
  * auto-generate and persist. See resolveEncryptionKey for the exact rules.
  */
 export function getEncryptionKey(): Buffer {
   if (encryptionKey) return encryptionKey;
-
-  const keyPath = path.join(STORE_DIR, KEY_FILE);
-  const resolved = resolveEncryptionKey({
+  encryptionKey = loadEncryptionKey({
+    storeDir: STORE_DIR,
     envKey: process.env.CARAPA_MAIL_ENCRYPTION_KEY,
     // Env is handled first, so readSecret's env fallback never changes the outcome.
     secretKey: readSecret('CARAPA_MAIL_ENCRYPTION_KEY'),
-    storeKeyHex: fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf-8') : null,
-    storeKeyPath: keyPath,
   });
-  if (resolved.warning) logger.warn('crypto', resolved.warning);
-  if (resolved.key) {
-    encryptionKey = resolved.key;
-    return encryptionKey;
-  }
-
-  // Auto-generate and persist
-  fs.mkdirSync(STORE_DIR, { recursive: true });
-  encryptionKey = crypto.randomBytes(32);
-  fs.writeFileSync(keyPath, encryptionKey.toString('hex') + '\n', { mode: 0o600 });
-  console.log(`[crypto] Generated encryption key → ${keyPath}`);
   return encryptionKey;
 }
 
