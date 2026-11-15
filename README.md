@@ -456,36 +456,87 @@ Use `start.sh` to manage all configurations:
 
 When using `--webmail`, SnappyMail connects to CarapaMail over the internal Docker network without TLS, so you must set `ALLOW_INSECURE_AUTH=true` in your `.env` file. See [ALLOW_INSECURE_AUTH](#configuration) for details.
 
-Three Docker Compose files are provided — pick the one that matches your needs.
+`start.sh` cannot start the PostgreSQL 18 variant (it only knows `docker-compose.yml` and `docker-compose.postgres.yml`, and `--down` does not stop a PG18 stack); use the `docker compose -f docker-compose.postgres18.yml` commands below.
+
+Four Docker Compose files are in the repository root:
+
+| File | Purpose |
+|------|---------|
+| `docker-compose.yml` | CarapaMail with SQLite (default, single container) |
+| `docker-compose.postgres.yml` | CarapaMail + PostgreSQL 17 (volume `pgdata`) |
+| `docker-compose.postgres18.yml` | CarapaMail + PostgreSQL 18 (volume `pgdata18`), for fresh installs |
+| `docker-compose.webmail.yml` | Optional SnappyMail overlay, combined with one of the files above (`-f docker-compose.yml -f docker-compose.webmail.yml`) |
+
+Pick one database file; add the webmail file on top if you want it.
+
+### Secrets (all database variants)
+
+The compose files read credentials from Docker secrets, not from `.env`. Each secret is a file at `${SECRETS_DIR}/<name>` on the host, mounted at `/run/secrets/<name>`:
+
+| Secret file | Used for | Env fallback |
+|-------------|----------|--------------|
+| `anthropic_api_key` | LLM API key | `ANTHROPIC_AUTH_TOKEN` |
+| `carapa_mail_token` | Admin API token | `CARAPA_MAIL_TOKEN` |
+| `carapa_mail_encryption_key` | Encryption key for stored credentials | `CARAPA_MAIL_ENCRYPTION_KEY` |
+| `carapa_mail_postgres` | Postgres password (PostgreSQL files only) | `CARAPA_MAIL_POSTGRES` |
+
+- **`docker compose up` does not work without them.** Every compose file declares these secrets as `file: ${SECRETS_DIR}/<name>`, so `SECRETS_DIR` must be set (shell or `.env` next to the compose file) to a host directory that contains one file per secret the chosen compose file declares. A missing file or unset `SECRETS_DIR` makes Compose refuse to start. `.env` must also exist, because the compose files load it with `env_file`.
+- Inside the container, `SECRETS_DIR` is fixed to `/run/secrets`. `src/config.ts` (`readSecret`) reads `/run/secrets/<name>` first and falls back to the environment variable above (for example from `.env`) only when the file is missing or empty.
+- The Postgres password is **only** read from the `carapa_mail_postgres` secret by the `postgres` container (`POSTGRES_PASSWORD_FILE`); setting `CARAPA_MAIL_POSTGRES` in `.env` is not enough.
+
+```bash
+mkdir -p secrets && chmod 700 secrets
+printf '%s' 'sk-ant-...'          > secrets/anthropic_api_key
+openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_token
+openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_encryption_key
+openssl rand -hex 24 | tr -d '\n' > secrets/carapa_mail_postgres   # PostgreSQL variants only
+chmod 600 secrets/*
+
+echo "SECRETS_DIR=$PWD/secrets" > .env
+```
+
+Keep `secrets/` out of version control and back up `carapa_mail_encryption_key`.
 
 ### SQLite (default)
 
 Zero-config, single-container setup. Good for personal use and small deployments.
 
-```bash
-# Set your API key
-echo 'ANTHROPIC_AUTH_TOKEN=sk-ant-...' > .env
+`docker-compose.yml` attaches CarapaMail to two external networks, `egress_proxy` and `agent_egress`. Compose fails if they do not exist, so create them once:
 
-# Start
+```bash
+docker network create egress_proxy
+docker network create agent_egress
+```
+
+Then create the secrets and `.env` as shown above (skip `carapa_mail_postgres`) and start:
+
+```bash
 docker compose up -d
 ```
 
 ### PostgreSQL
 
-For larger deployments with many accounts or when you want a proper database.
+For larger deployments with many accounts or when you want a proper database. Uses PostgreSQL 17.
 
 ```bash
-# Set your API key and a Postgres password
-cat > .env <<EOF
-ANTHROPIC_AUTH_TOKEN=sk-ant-...
-CARAPA_MAIL_POSTGRES=change-me-to-something-strong
-EOF
+# Create secrets/ and .env as shown above, including secrets/carapa_mail_postgres
 
-# Start
 docker compose -f docker-compose.postgres.yml up -d
 ```
 
 CarapaMail waits for PostgreSQL to pass its healthcheck before starting. The database, user, and schema are created automatically.
+
+### PostgreSQL 18
+
+Use `docker-compose.postgres18.yml` for **fresh installs** that have no existing PostgreSQL data. It runs `postgres:18.4-alpine` on a separate volume, `pgdata18`. PostgreSQL 18 moved `PGDATA` to `/var/lib/postgresql/<major>/docker`, so this file mounts the parent `/var/lib/postgresql`.
+
+```bash
+# Create secrets/ and .env as shown above, including secrets/carapa_mail_postgres
+
+docker compose -f docker-compose.postgres18.yml up -d
+```
+
+> **Warning: existing PostgreSQL 17 users must migrate first.** A PG17 data directory does not work in place. PG18 does not fail on it; it starts a new, empty cluster, so your data looks gone. Do not just switch compose files. Run `./migrate-to-pg18.sh` (dump and restore; your PG17 volume is kept for rollback), then use the PG18 file. See [MIGRATION.md](MIGRATION.md). If you stay on PG17, keep using `docker-compose.postgres.yml`.
 
 ### Security hardening
 
