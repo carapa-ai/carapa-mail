@@ -54,7 +54,9 @@ describe('Crypto', () => {
       const encrypted = encrypt('secret');
       const parts = encrypted.split(':');
       // Flip a byte in the ciphertext
-      const tampered = parts[0] + ':' + parts[1] + ':' + 'ff' + parts[2].slice(2);
+      const ct = Buffer.from(parts[2], 'hex');
+      ct[0] ^= 0xff;
+      const tampered = `${parts[0]}:${parts[1]}:${ct.toString('hex')}`;
       expect(() => decrypt(tampered)).toThrow();
     });
 
