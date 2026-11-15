@@ -1,7 +1,7 @@
 // Required Notice: Copyright Regun Software SRL (https://carapa.ai)
 
 import { expect, test, describe, beforeAll } from 'bun:test';
-import { encrypt, decrypt, hashPassword, verifyPassword, getEncryptionKey } from './crypto.js';
+import { encrypt, decrypt, hashPassword, verifyPassword, getEncryptionKey, resolveEncryptionKey } from './crypto.js';
 
 describe('Crypto', () => {
   beforeAll(() => {
@@ -101,5 +101,83 @@ describe('Crypto', () => {
       expect(verifyPassword('test', 'no-colon-here')).toBe(false);
       expect(verifyPassword('test', '')).toBe(false);
     });
+  });
+});
+
+describe('resolveEncryptionKey', () => {
+  const ENV = 'a'.repeat(64);
+  const SECRET = 'b'.repeat(64);
+  const STORE = 'c'.repeat(64);
+
+  test('1: env key wins over secret and store key', () => {
+    const r = resolveEncryptionKey({ envKey: ENV, secretKey: SECRET, storeKeyHex: STORE });
+    expect(r.source).toBe('env');
+    expect(r.key!.toString('hex')).toBe(ENV);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('1: invalid env key throws', () => {
+    expect(() => resolveEncryptionKey({ envKey: 'abc', secretKey: SECRET })).toThrow(
+      'CARAPA_MAIL_ENCRYPTION_KEY must be 64 hex characters',
+    );
+  });
+
+  test('2a: store key differing from the secret is kept, with a warning', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET, storeKeyHex: STORE + '\n' });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(STORE);
+    expect(r.warning).toContain('ignored');
+    expect(r.warning).toContain('README');
+    expect(r.warning).not.toContain(SECRET);
+    expect(r.warning).not.toContain(STORE);
+  });
+
+  test('2b: store key equal to the secret is used without a warning', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET.toUpperCase(), storeKeyHex: SECRET + '\n' });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(SECRET);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('2c: secret is used when there is no store key', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET, storeKeyHex: null });
+    expect(r.source).toBe('secret');
+    expect(r.key!.toString('hex')).toBe(SECRET);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('2d: malformed secret with a store key keeps the store key and warns', () => {
+    const r = resolveEncryptionKey({ secretKey: 'not-hex', storeKeyHex: STORE });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(STORE);
+    expect(r.warning).toContain('carapa_mail_encryption_key');
+    expect(r.warning).not.toContain('not-hex');
+  });
+
+  test('2d: malformed secret without a store key throws and never generates', () => {
+    expect(() => resolveEncryptionKey({ secretKey: 'short', storeKeyHex: null })).toThrow(
+      'carapa_mail_encryption_key',
+    );
+  });
+
+  test('3: store key is used when no env key or secret is set', () => {
+    for (const secretKey of [undefined, '']) {
+      const r = resolveEncryptionKey({ secretKey, storeKeyHex: STORE });
+      expect(r.source).toBe('store');
+      expect(r.key!.toString('hex')).toBe(STORE);
+      expect(r.warning).toBeUndefined();
+    }
+  });
+
+  test('3: invalid store key throws', () => {
+    expect(() => resolveEncryptionKey({ storeKeyHex: 'zz', storeKeyPath: '/x/.encryption-key' })).toThrow(
+      'Invalid encryption key in /x/.encryption-key',
+    );
+  });
+
+  test('4: nothing configured asks the caller to generate', () => {
+    const r = resolveEncryptionKey({ storeKeyHex: null });
+    expect(r.source).toBe('generate');
+    expect(r.key).toBeNull();
   });
 });
