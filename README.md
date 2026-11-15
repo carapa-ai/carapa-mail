@@ -190,7 +190,7 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `ANTHROPIC_AUTH_TOKEN` | — | LLM API key (required for the `anthropic` backend) |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | API base URL. Override to use a local proxy or alternative endpoint |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | Model for filtering. Haiku is recommended for low latency and cost |
-| `CARAPA_MAIL_ENCRYPTION_KEY` | (auto-generated) | 32-byte hex key for AES-256-GCM password encryption. If not set, a key is generated at `store/.encryption-key` (mode 0600). **Back this up** — if lost, all stored passwords are unrecoverable |
+| `CARAPA_MAIL_ENCRYPTION_KEY` | (auto-generated) | 32-byte hex key for AES-256-GCM password encryption. Wins over everything else. If not set, the `carapa_mail_encryption_key` Docker secret is used when `store/.encryption-key` does not exist yet; otherwise `store/.encryption-key`; otherwise a key is generated there (mode 0600). See [Secrets](#secrets-all-database-variants). **Back this up** — if lost, all stored passwords are unrecoverable |
 | `DRAFTS_FOLDER` | `Drafts` | Folder `carapamail_save_draft` uses when the account has no `\Drafts` special-use folder; created if missing |
 | `FILTER_THINKING` | `auto` | Whether the filter sends `thinking: disabled` to the LLM. `auto` = only on anthropic.com; `disabled` = always (use for local/proxy backends that default to extended thinking and are slow); `default` = never |
 | `FILTER_CONFIDENCE_THRESHOLD` | `0.7` | Below this confidence score, quarantine instead of hard-reject |
@@ -477,7 +477,7 @@ The compose files read credentials from Docker secrets, not from `.env`. Each se
 |-------------|----------|--------------|
 | `anthropic_api_key` | LLM API key | `ANTHROPIC_AUTH_TOKEN` |
 | `carapa_mail_token` | Admin API token | `CARAPA_MAIL_TOKEN` |
-| `carapa_mail_encryption_key` | Declared by the compose files, but **not read for the encryption key** (see below) | `CARAPA_MAIL_ENCRYPTION_KEY` |
+| `carapa_mail_encryption_key` | Encryption key for stored account passwords, used only on a fresh install (see below) | `CARAPA_MAIL_ENCRYPTION_KEY` |
 | `carapa_mail_postgres` | Postgres password (PostgreSQL files only) | `CARAPA_MAIL_POSTGRES` |
 
 - **`docker compose up` does not work without them.** Every compose file declares these secrets as `file: ${SECRETS_DIR}/<name>`, so `SECRETS_DIR` must be set (shell or `.env` next to the compose file) to a host directory that contains one file per secret the chosen compose file declares. A missing file or unset `SECRETS_DIR` makes Compose refuse to start. `.env` must also exist, because the compose files load it with `env_file`.
@@ -504,12 +504,19 @@ If CarapaMail cannot read a secret file, `readSecret` does not report an error; 
 
 Keep `secrets/` out of version control.
 
-**Encryption key limitation.** `src/crypto.ts` reads `CARAPA_MAIL_ENCRYPTION_KEY` straight from the process environment and does not use the `carapa_mail_encryption_key` secret, so that file has no effect on the key. The key is chosen in this order:
+**Encryption key order.** The key that encrypts stored account passwords is chosen in this order:
 
-1. `CARAPA_MAIL_ENCRYPTION_KEY` (64 hex characters) from `.env`, if set.
-2. Otherwise `/app/store/.encryption-key`, which CarapaMail generates on first start inside the `store` volume.
+1. `CARAPA_MAIL_ENCRYPTION_KEY` (64 hex characters) from the environment or `.env`, if set.
+2. Otherwise the `carapa_mail_encryption_key` secret, if the file is non-empty:
+   - if `/app/store/.encryption-key` already exists, **that file's key is kept** and the secret is ignored (CarapaMail logs one warning when the two differ or the secret is not 64 hex characters);
+   - if no `.encryption-key` file exists, the secret is used and no key file is written;
+   - if the secret is not 64 hex characters and there is no `.encryption-key` file, CarapaMail refuses to start rather than generate a different key.
+3. Otherwise `/app/store/.encryption-key`, if it exists.
+4. Otherwise CarapaMail generates a key and writes it to `/app/store/.encryption-key`.
 
-So back up the key you actually use: either your `CARAPA_MAIL_ENCRYPTION_KEY` value or the `.encryption-key` file in the `store` volume. Without it, stored account credentials cannot be decrypted. To use your own key, add `CARAPA_MAIL_ENCRYPTION_KEY=<64 hex chars>` to `.env` (for example the value from `openssl rand -hex 32`); the secret file must still exist because the compose files declare it.
+Existing installs keep `store/.encryption-key`. Older versions ignored the secret, so any install that has already started has a `.encryption-key` file holding the key that encrypted its data, and a secret file that differs from it (for example the random one from the snippet above) has no effect. Switching an existing install to a different key is not supported automatically: stored passwords would become undecryptable, and there is no re-encryption or key-rotation command.
+
+Back up the key you actually use: the secret file, your `CARAPA_MAIL_ENCRYPTION_KEY` value, or the `.encryption-key` file in the `store` volume. Without it, stored account credentials cannot be decrypted.
 
 ### SQLite (default)
 

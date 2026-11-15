@@ -4,7 +4,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
-import { STORE_DIR, TLS_CERT_PATH, TLS_KEY_PATH, PUBLIC_HOSTNAME } from './config.js';
+import { STORE_DIR, TLS_CERT_PATH, TLS_KEY_PATH, PUBLIC_HOSTNAME, readSecret } from './config.js';
+import { logger } from './logger.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
@@ -13,36 +14,120 @@ const KEY_FILE = '.encryption-key';
 
 let encryptionKey: Buffer | null = null;
 
+const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
+
+export type EncryptionKeySource = 'env' | 'secret' | 'store' | 'generate';
+
+export interface ResolvedEncryptionKey {
+  /** The chosen key, or null when `source` is 'generate' (the caller creates and persists one). */
+  key: Buffer | null;
+  source: EncryptionKeySource;
+  /** Set when a configured key is ignored. Never contains key material. */
+  warning?: string;
+}
+
 /**
- * Get or generate the master encryption key.
- * Priority: CARAPA_MAIL_ENCRYPTION_KEY env var → persisted file in store/ → auto-generate and persist.
+ * Decide which master key to use. Pure: no I/O, no logging.
+ *
+ * Order: env var → Docker secret `carapa_mail_encryption_key` → `store/.encryption-key` → generate.
+ * Data already encrypted with `store/.encryption-key` is never orphaned: when that file exists,
+ * it wins over a differing or malformed secret (with a warning). The secret is only used when
+ * there is no store key file yet. Without an env key, a configured secret that is not 64 hex
+ * chars and has no store key to fall back on throws instead of generating a different key.
+ *
+ * `storeKeyHex` is the content of the store key file, or null when the file does not exist.
+ * `storeKeyPath` is only used in error and warning messages.
+ */
+export function resolveEncryptionKey(opts: {
+  envKey?: string;
+  secretKey?: string;
+  storeKeyHex?: string | null;
+  storeKeyPath?: string;
+}): ResolvedEncryptionKey {
+  // The env value is validated as supplied: a whitespace-only value must throw, not fall through.
+  const envKey = opts.envKey;
+  const secretKey = opts.secretKey?.trim();
+  const storeKeyHex = opts.storeKeyHex == null ? null : opts.storeKeyHex.trim();
+  const storePath = opts.storeKeyPath ?? `store/${KEY_FILE}`;
+
+  if (envKey) {
+    if (!HEX_KEY_RE.test(envKey)) {
+      throw new Error('CARAPA_MAIL_ENCRYPTION_KEY must be 64 hex characters (32 bytes)');
+    }
+    return { key: Buffer.from(envKey, 'hex'), source: 'env' };
+  }
+
+  const useStoreKey = (warning?: string): ResolvedEncryptionKey => {
+    if (storeKeyHex === null || !HEX_KEY_RE.test(storeKeyHex)) {
+      throw new Error(`Invalid encryption key in ${storePath}`);
+    }
+    return { key: Buffer.from(storeKeyHex, 'hex'), source: 'store', warning };
+  };
+
+  if (secretKey) {
+    if (!HEX_KEY_RE.test(secretKey)) {
+      if (storeKeyHex !== null) {
+        return useStoreKey(
+          `Docker secret carapa_mail_encryption_key is not 64 hex characters and is ignored; ` +
+          `existing data is encrypted with ${storePath}. See README "Secrets".`,
+        );
+      }
+      throw new Error('Docker secret carapa_mail_encryption_key must be 64 hex characters (32 bytes)');
+    }
+    if (storeKeyHex === null) {
+      return { key: Buffer.from(secretKey, 'hex'), source: 'secret' };
+    }
+    if (storeKeyHex.toLowerCase() === secretKey.toLowerCase()) {
+      return useStoreKey();
+    }
+    return useStoreKey(
+      `Docker secret carapa_mail_encryption_key is ignored because existing data is encrypted ` +
+      `with ${storePath}. See README "Secrets".`,
+    );
+  }
+
+  if (storeKeyHex !== null) return useStoreKey();
+  return { key: null, source: 'generate' };
+}
+
+/**
+ * Resolve the master key from the given inputs and the store directory, generating and
+ * persisting one only when nothing is configured. Does not cache.
+ * The store key file is not touched when `envKey` is set.
+ */
+export function loadEncryptionKey(opts: { storeDir: string; envKey?: string; secretKey?: string }): Buffer {
+  const keyPath = path.join(opts.storeDir, KEY_FILE);
+  const resolved = resolveEncryptionKey({
+    envKey: opts.envKey,
+    secretKey: opts.secretKey,
+    storeKeyHex: !opts.envKey && fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf-8') : null,
+    storeKeyPath: keyPath,
+  });
+  if (resolved.warning) logger.warn('crypto', resolved.warning);
+  if (resolved.key) return resolved.key;
+
+  // Auto-generate and persist
+  fs.mkdirSync(opts.storeDir, { recursive: true });
+  const key = crypto.randomBytes(32);
+  fs.writeFileSync(keyPath, key.toString('hex') + '\n', { mode: 0o600 });
+  console.log(`[crypto] Generated encryption key → ${keyPath}`);
+  return key;
+}
+
+/**
+ * Get or generate the master encryption key (cached).
+ * Priority: CARAPA_MAIL_ENCRYPTION_KEY env var → Docker secret carapa_mail_encryption_key
+ * (only when no store/.encryption-key exists yet) → persisted store/.encryption-key →
+ * auto-generate and persist. See resolveEncryptionKey for the exact rules.
  */
 export function getEncryptionKey(): Buffer {
   if (encryptionKey) return encryptionKey;
-
-  const envKey = process.env.CARAPA_MAIL_ENCRYPTION_KEY;
-  if (envKey) {
-    encryptionKey = Buffer.from(envKey, 'hex');
-    if (encryptionKey.length !== 32) {
-      throw new Error('CARAPA_MAIL_ENCRYPTION_KEY must be 64 hex characters (32 bytes)');
-    }
-    return encryptionKey;
-  }
-
-  const keyPath = path.join(STORE_DIR, KEY_FILE);
-  if (fs.existsSync(keyPath)) {
-    encryptionKey = Buffer.from(fs.readFileSync(keyPath, 'utf-8').trim(), 'hex');
-    if (encryptionKey.length !== 32) {
-      throw new Error(`Invalid encryption key in ${keyPath}`);
-    }
-    return encryptionKey;
-  }
-
-  // Auto-generate and persist
-  fs.mkdirSync(STORE_DIR, { recursive: true });
-  encryptionKey = crypto.randomBytes(32);
-  fs.writeFileSync(keyPath, encryptionKey.toString('hex') + '\n', { mode: 0o600 });
-  console.log(`[crypto] Generated encryption key → ${keyPath}`);
+  encryptionKey = loadEncryptionKey({
+    storeDir: STORE_DIR,
+    envKey: process.env.CARAPA_MAIL_ENCRYPTION_KEY,
+    // Env is handled first, so readSecret's env fallback never changes the outcome.
+    secretKey: readSecret('CARAPA_MAIL_ENCRYPTION_KEY'),
+  });
   return encryptionKey;
 }
 

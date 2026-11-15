@@ -1,7 +1,10 @@
 // Required Notice: Copyright Regun Software SRL (https://carapa.ai)
 
 import { expect, test, describe, beforeAll } from 'bun:test';
-import { encrypt, decrypt, hashPassword, verifyPassword, getEncryptionKey } from './crypto.js';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { encrypt, decrypt, hashPassword, verifyPassword, getEncryptionKey, resolveEncryptionKey, loadEncryptionKey } from './crypto.js';
 
 describe('Crypto', () => {
   beforeAll(() => {
@@ -102,4 +105,146 @@ describe('Crypto', () => {
       expect(verifyPassword('test', '')).toBe(false);
     });
   });
+});
+
+describe('resolveEncryptionKey', () => {
+  const ENV = 'a'.repeat(64);
+  const SECRET = 'b'.repeat(64);
+  const STORE = 'c'.repeat(64);
+
+  test('1: env key wins over secret and store key', () => {
+    const r = resolveEncryptionKey({ envKey: ENV, secretKey: SECRET, storeKeyHex: STORE });
+    expect(r.source).toBe('env');
+    expect(r.key!.toString('hex')).toBe(ENV);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('1: invalid env key throws', () => {
+    expect(() => resolveEncryptionKey({ envKey: 'abc', secretKey: SECRET })).toThrow(
+      'CARAPA_MAIL_ENCRYPTION_KEY must be 64 hex characters',
+    );
+  });
+
+  test('1: whitespace-only env key throws instead of falling through', () => {
+    for (const envKey of ['   ', '\n', ENV + '\n', ' ' + ENV]) {
+      expect(() => resolveEncryptionKey({ envKey, secretKey: SECRET, storeKeyHex: STORE })).toThrow(
+        'CARAPA_MAIL_ENCRYPTION_KEY must be 64 hex characters',
+      );
+      expect(() => resolveEncryptionKey({ envKey })).toThrow('CARAPA_MAIL_ENCRYPTION_KEY');
+    }
+  });
+
+  test('2a: store key differing from the secret is kept, with a warning', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET, storeKeyHex: STORE + '\n' });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(STORE);
+    expect(r.warning).toContain('ignored');
+    expect(r.warning).toContain('README');
+    expect(r.warning).not.toContain(SECRET);
+    expect(r.warning).not.toContain(STORE);
+  });
+
+  test('2b: store key equal to the secret is used without a warning', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET.toUpperCase(), storeKeyHex: SECRET + '\n' });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(SECRET);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('2c: secret is used when there is no store key', () => {
+    const r = resolveEncryptionKey({ secretKey: SECRET, storeKeyHex: null });
+    expect(r.source).toBe('secret');
+    expect(r.key!.toString('hex')).toBe(SECRET);
+    expect(r.warning).toBeUndefined();
+  });
+
+  test('2d: malformed secret with a store key keeps the store key and warns', () => {
+    const r = resolveEncryptionKey({ secretKey: 'not-hex', storeKeyHex: STORE });
+    expect(r.source).toBe('store');
+    expect(r.key!.toString('hex')).toBe(STORE);
+    expect(r.warning).toContain('carapa_mail_encryption_key');
+    expect(r.warning).not.toContain('not-hex');
+  });
+
+  test('2d: malformed secret without a store key throws and never generates', () => {
+    expect(() => resolveEncryptionKey({ secretKey: 'short', storeKeyHex: null })).toThrow(
+      'carapa_mail_encryption_key',
+    );
+  });
+
+  test('3: store key is used when no env key or secret is set', () => {
+    for (const secretKey of [undefined, '']) {
+      const r = resolveEncryptionKey({ secretKey, storeKeyHex: STORE });
+      expect(r.source).toBe('store');
+      expect(r.key!.toString('hex')).toBe(STORE);
+      expect(r.warning).toBeUndefined();
+    }
+  });
+
+  test('3: invalid store key throws', () => {
+    expect(() => resolveEncryptionKey({ storeKeyHex: 'zz', storeKeyPath: '/x/.encryption-key' })).toThrow(
+      'Invalid encryption key in /x/.encryption-key',
+    );
+  });
+
+  test('4: nothing configured asks the caller to generate', () => {
+    const r = resolveEncryptionKey({ storeKeyHex: null });
+    expect(r.source).toBe('generate');
+    expect(r.key).toBeNull();
+  });
+});
+
+describe('loadEncryptionKey (temp store dir)', () => {
+  const ENV = 'a'.repeat(64);
+  const SECRET = 'b'.repeat(64);
+  const STORE = 'c'.repeat(64);
+
+  function withDir<T>(fn: (dir: string, keyFile: string) => T): T {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crypto-key-'));
+    try {
+      return fn(dir, path.join(dir, '.encryption-key'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('env key does not touch an unreadable store key path', () =>
+    withDir((dir, keyFile) => {
+      fs.mkdirSync(keyFile); // reading it would throw EISDIR
+      expect(loadEncryptionKey({ storeDir: dir, envKey: ENV, secretKey: SECRET }).toString('hex')).toBe(ENV);
+    }));
+
+  test('whitespace-only env key throws and does not generate a key file', () =>
+    withDir((dir, keyFile) => {
+      expect(() => loadEncryptionKey({ storeDir: dir, envKey: '   ' })).toThrow('CARAPA_MAIL_ENCRYPTION_KEY');
+      expect(fs.existsSync(keyFile)).toBe(false);
+    }));
+
+  test('secret is used without writing a store key file', () =>
+    withDir((dir, keyFile) => {
+      expect(loadEncryptionKey({ storeDir: dir, secretKey: SECRET }).toString('hex')).toBe(SECRET);
+      expect(fs.existsSync(keyFile)).toBe(false);
+    }));
+
+  test('existing store key beats a differing secret', () =>
+    withDir((dir, keyFile) => {
+      fs.writeFileSync(keyFile, STORE + '\n');
+      expect(loadEncryptionKey({ storeDir: dir, secretKey: SECRET }).toString('hex')).toBe(STORE);
+      expect(fs.readFileSync(keyFile, 'utf-8')).toBe(STORE + '\n');
+    }));
+
+  test('malformed secret without a store key throws and does not generate', () =>
+    withDir((dir, keyFile) => {
+      expect(() => loadEncryptionKey({ storeDir: dir, secretKey: 'nope' })).toThrow('carapa_mail_encryption_key');
+      expect(fs.existsSync(keyFile)).toBe(false);
+    }));
+
+  test('nothing configured generates and persists a key with mode 0600', () =>
+    withDir((dir, keyFile) => {
+      const key = loadEncryptionKey({ storeDir: dir });
+      expect(fs.readFileSync(keyFile, 'utf-8').trim()).toBe(key.toString('hex'));
+      expect(fs.statSync(keyFile).mode & 0o777).toBe(0o600);
+      // A second load returns the persisted key.
+      expect(loadEncryptionKey({ storeDir: dir }).equals(key)).toBe(true);
+    }));
 });
