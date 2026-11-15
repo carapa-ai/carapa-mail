@@ -477,7 +477,7 @@ The compose files read credentials from Docker secrets, not from `.env`. Each se
 |-------------|----------|--------------|
 | `anthropic_api_key` | LLM API key | `ANTHROPIC_AUTH_TOKEN` |
 | `carapa_mail_token` | Admin API token | `CARAPA_MAIL_TOKEN` |
-| `carapa_mail_encryption_key` | Encryption key for stored credentials | `CARAPA_MAIL_ENCRYPTION_KEY` |
+| `carapa_mail_encryption_key` | Declared by the compose files, but **not read for the encryption key** (see below) | `CARAPA_MAIL_ENCRYPTION_KEY` |
 | `carapa_mail_postgres` | Postgres password (PostgreSQL files only) | `CARAPA_MAIL_POSTGRES` |
 
 - **`docker compose up` does not work without them.** Every compose file declares these secrets as `file: ${SECRETS_DIR}/<name>`, so `SECRETS_DIR` must be set (shell or `.env` next to the compose file) to a host directory that contains one file per secret the chosen compose file declares. A missing file or unset `SECRETS_DIR` makes Compose refuse to start. `.env` must also exist, because the compose files load it with `env_file`.
@@ -490,12 +490,25 @@ printf '%s' 'sk-ant-...'          > secrets/anthropic_api_key
 openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_token
 openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_encryption_key
 openssl rand -hex 24 | tr -d '\n' > secrets/carapa_mail_postgres   # PostgreSQL variants only
+
+# The container runs as UID 1000 and sees each secret with its host owner and mode.
+# Make the files readable by UID 1000 (skip the chown if your host user is already UID 1000):
+sudo chown 1000:1000 secrets secrets/*
 chmod 600 secrets/*
 
 echo "SECRETS_DIR=$PWD/secrets" > .env
 ```
 
-Keep `secrets/` out of version control and back up `carapa_mail_encryption_key`.
+If CarapaMail cannot read a secret file, `readSecret` does not report an error; it silently falls back to the environment variable, which is usually unset. Check file ownership first if the API key or admin token appears to be missing. (The `postgres` container reads its password file as root, so it is not affected.)
+
+Keep `secrets/` out of version control.
+
+**Encryption key limitation.** `src/crypto.ts` reads `CARAPA_MAIL_ENCRYPTION_KEY` straight from the process environment and does not use the `carapa_mail_encryption_key` secret, so that file has no effect on the key. The key is chosen in this order:
+
+1. `CARAPA_MAIL_ENCRYPTION_KEY` (64 hex characters) from `.env`, if set.
+2. Otherwise `/app/store/.encryption-key`, which CarapaMail generates on first start inside the `store` volume.
+
+So back up the key you actually use: either your `CARAPA_MAIL_ENCRYPTION_KEY` value or the `.encryption-key` file in the `store` volume. Without it, stored account credentials cannot be decrypted. To use your own key, add `CARAPA_MAIL_ENCRYPTION_KEY=<64 hex chars>` to `.env` (for example the value from `openssl rand -hex 32`); the secret file must still exist because the compose files declare it.
 
 ### SQLite (default)
 
