@@ -490,13 +490,14 @@ printf '%s' 'sk-ant-...'          > secrets/anthropic_api_key
 openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_token
 openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_encryption_key
 openssl rand -hex 24 | tr -d '\n' > secrets/carapa_mail_postgres   # PostgreSQL variants only
-
-# The container runs as UID 1000 and sees each secret with its host owner and mode.
-# Make the files readable by UID 1000 (skip the chown if your host user is already UID 1000):
-sudo chown 1000:1000 secrets secrets/*
 chmod 600 secrets/*
 
 echo "SECRETS_DIR=$PWD/secrets" > .env
+
+# Last step: the container runs as UID 1000 and sees each secret with its host owner and mode.
+# Hand the files to UID 1000 (skip this if your host user is already UID 1000).
+# After this you need sudo to read or edit them.
+sudo chown 1000:1000 secrets secrets/*
 ```
 
 If CarapaMail cannot read a secret file, `readSecret` does not report an error; it silently falls back to the environment variable, which is usually unset. Check file ownership first if the API key or admin token appears to be missing. (The `postgres` container reads its password file as root, so it is not affected.)
