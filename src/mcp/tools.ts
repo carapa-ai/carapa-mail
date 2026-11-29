@@ -24,6 +24,7 @@ import {
   deleteMessages,
   moveMessages,
   markMessagesRead,
+  markMessagesFlagged,
   appendDraft,
   resolveAccount,
   sanitizeMessageBody,
@@ -253,21 +254,22 @@ export function registerTools(
 
   tool(
     'carapamail_list_emails',
-    'List emails in a folder (newest first). Returns paginated results with items (uid, from, to, subject, date, seen, attachment_count), total, page, totalPages, hasMore.',
+    'List emails in a folder (newest first). Returns paginated results with items (uid, from, to, subject, date, seen, flagged, attachment_count), total, page, totalPages, hasMore. Optional flagged filter: true = only starred emails, false = only unstarred (totals count matching emails only).',
     {
       folder: z.string().optional().describe('IMAP folder path (default: INBOX)'),
       limit: z.coerce.number().optional().describe('Max emails to return (default: 20, max: 50)'),
       page: z.coerce.number().optional().describe('Page number for pagination (default: 1)'),
+      flagged: z.boolean().optional().describe('Only starred (true) or only unstarred (false) emails; omit for all'),
       account: z.string().optional().describe('Account ID or email (default: first account)'),
     },
-    async (args: { folder?: string; limit?: number; page?: number; account?: string }) => {
+    async (args: { folder?: string; limit?: number; page?: number; flagged?: boolean; account?: string }) => {
       try {
         const { account: acc, err } = requireAccount(args.account, 'receive');
         if (err) return err;
         const folder = args.folder || 'INBOX';
         const limit = Math.min(args.limit || 20, 50);
         const page = args.page || 1;
-        return text(await listMessages(folder, limit, page, acc.id));
+        return text(await listMessages(folder, limit, page, acc.id, args.flagged));
       } catch (e: any) {
         return error(`Failed to list emails: ${e.message}`);
       }
@@ -276,7 +278,7 @@ export function registerTools(
 
   tool(
     'carapamail_read_email',
-    'Read a specific email by UID. Returns full headers, text body, and attachment metadata.',
+    'Read a specific email by UID. Returns full headers, text body (including flagged state), and attachment metadata.',
     {
       uid: z.coerce.number().describe('Email UID number'),
       folder: z.string().optional().describe('IMAP folder path (default: INBOX)'),
@@ -371,7 +373,7 @@ export function registerTools(
 
   tool(
     'carapamail_search',
-    'Search emails in a folder. Returns paginated results with items (uid, from, to, subject, date, seen), total, page, totalPages, hasMore.',
+    'Search emails in a folder. Returns paginated results with items (uid, from, to, subject, date, seen, flagged, attachment_count), total, page, totalPages, hasMore. Optional flagged filter: true = only starred emails, false = only unstarred (totals count matching emails only).',
     {
       query: z.string().describe('Search query string'),
       field: z.enum(['from', 'to', 'subject', 'body', 'all']).optional().describe('Field to search (default: all)'),
@@ -380,9 +382,10 @@ export function registerTools(
       before: z.string().optional().describe('Only return emails before this ISO date'),
       limit: z.coerce.number().optional().describe('Max results per page (default: 20, max: 50)'),
       page: z.coerce.number().optional().describe('Page number for pagination (default: 1)'),
+      flagged: z.boolean().optional().describe('Only starred (true) or only unstarred (false) emails; omit for all'),
       account: z.string().optional().describe('Account ID or email (default: first account)'),
     },
-    async (args: { query: string; field?: string; folder?: string; since?: string; before?: string; limit?: number; page?: number; account?: string }) => {
+    async (args: { query: string; field?: string; folder?: string; since?: string; before?: string; limit?: number; page?: number; flagged?: boolean; account?: string }) => {
       try {
         const { account: acc, err } = requireAccount(args.account, 'receive');
         if (err) return err;
@@ -396,6 +399,7 @@ export function registerTools(
           Math.min(args.limit || 20, 50),
           args.page || 1,
           acc.id,
+          args.flagged,
         );
         return text(results);
       } catch (e: any) {
@@ -554,6 +558,27 @@ export function registerTools(
         return text({ updated, seen: args.seen });
       } catch (e: any) {
         return error(`Failed to update read state: ${e.message}`);
+      }
+    },
+  );
+
+  tool(
+    'carapamail_mark_flagged',
+    'Star (flag) or unstar emails by UID.',
+    {
+      account: z.string().optional(),
+      folder: z.string().optional(),
+      uids: z.array(z.coerce.number().int().positive()).min(1).max(100),
+      flagged: z.boolean(),
+    },
+    async (args: { account?: string; folder?: string; uids: number[]; flagged: boolean }) => {
+      try {
+        const { account: acc, err } = requireAccount(args.account, 'receive');
+        if (err) return err;
+        const updated = await markMessagesFlagged(args.folder || 'INBOX', args.uids, args.flagged, acc.id);
+        return text({ updated, flagged: args.flagged });
+      } catch (e: any) {
+        return error(`Failed to update star state: ${e.message}`);
       }
     },
   );

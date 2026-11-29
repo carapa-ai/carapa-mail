@@ -314,12 +314,13 @@ A token grants access only to accounts where it is set. Within those accounts, o
 |------|-------------|
 | `carapamail_list_accounts` | List accessible accounts (IDs and emails, no passwords) |
 | `carapamail_list_folders` | List IMAP folders with message counts |
-| `carapamail_list_emails` | List emails in a folder (paginated, newest first; each item includes `attachment_count`) |
+| `carapamail_list_emails` | List emails in a folder (paginated, newest first; each item includes `attachment_count` and `flagged`; optional `flagged` filter: `true` = only starred, `false` = only unstarred, with totals counting matching mails only) |
 | `carapamail_read_email` | Read a specific email by UID (on-demand AI filter on first read); returns attachment metadata (name, type, size) |
 | `carapamail_download_attachment` | Get a short-lived download link for one attachment (runs the same security gate as read) |
-| `carapamail_search` | Search emails with field/date filters (paginated) |
+| `carapamail_search` | Search emails with field/date filters (paginated; items include `flagged`, optional `flagged` filter as in `carapamail_list_emails`) |
 | `carapamail_send` | Compose and send an email (goes through outbound filter) |
 | `carapamail_save_draft` | Save a draft (new mail or reply, same arguments as `carapamail_send`) in the account's Drafts folder. Nothing is sent and the outbound filter is not involved; the user reviews and sends it from their mail client. Appended with `\Draft` + `\Seen` to the `\Drafts` special-use folder, else `DRAFTS_FOLDER` (created if missing). Returns `{ folder, uid, messageId }` (`uid` is `null` when the server does not report APPENDUID) |
+| `carapamail_mark_flagged` | Star (`\Flagged`) or unstar emails by UID (`uids` 1..100, `flagged: boolean`, optional `folder`, default INBOX). Needs MCP read permission. Returns `{ updated, flagged }`; `carapamail_read_email` also returns `flagged` |
 | `carapamail_delete` | Delete emails by UID (bulk) |
 | `carapamail_move` | Move emails to another folder (bulk) |
 | `carapamail_stats` | Get filtering statistics |
