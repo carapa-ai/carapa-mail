@@ -16,7 +16,7 @@ Changes since the public 0.9.0-beta.4 release.
 
 ### Security
 
-- PostgreSQL images are now built locally (`postgres/Dockerfile`, tagged `carapamail-postgres:17` / `:18`) from the official Alpine images, with Alpine packages upgraded and `gosu` replaced by `su-exec`. The upstream `gosu` binary is built with an old Go toolchain (CVE-2025-68121 and others). Both PostgreSQL compose files use this image; `docker compose up` builds it on first start.
+- PostgreSQL images are now built locally (`postgres/Dockerfile`, tagged `carapamail-postgres:17` / `:18`) from the official Alpine images, with Alpine packages upgraded and `gosu` replaced by `su-exec`. The upstream `gosu` binary is built with an old Go toolchain (CVE-2025-68121 and others). Both PostgreSQL compose files use this image; `docker compose up` builds it on first start. `build.sh` now builds and scans these images instead of the stock `postgres:17-alpine`.
 - SnappyMail webmail image moved to `php:8.3-fpm-alpine3.23` and upgrades Alpine packages at build time.
 - Dependency overrides raised for vulnerable transitive packages (`@hono/node-server` 2.x, `qs` 6.16.1+, `body-parser`, `fast-uri`, `form-data`, `ip-address`, `proxy-addr`).
 

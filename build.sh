@@ -1,6 +1,7 @@
 #!/bin/bash
 # ── CarapaMail — Build & CVE Scan ─────────────────────────────────
-# Builds the carapamail image and scans all images for known CVEs.
+# Builds the carapamail, snappymail and patched PostgreSQL images and
+# scans them for known CVEs.
 # Exit code is always 0 (advisory only).
 set -e
 
@@ -22,12 +23,15 @@ echo ""
 echo "Building snappymail:latest...${BUILD_ARGS:+ (no cache)}"
 docker build $BUILD_ARGS -t "snappymail:latest" webmail/
 
-# Pull third-party images if not present
-if ! docker image inspect "postgres:17-alpine" >/dev/null 2>&1; then
-    echo ""
-    echo "Pulling postgres:17-alpine..."
-    docker pull "postgres:17-alpine"
-fi
+# Patched PostgreSQL images used by the compose files (see postgres/Dockerfile).
+# Keep the 18 base in sync with docker-compose.postgres18.yml.
+echo ""
+echo "Building carapamail-postgres:17...${BUILD_ARGS:+ (no cache)}"
+docker build $BUILD_ARGS -t "carapamail-postgres:17" postgres/
+
+echo ""
+echo "Building carapamail-postgres:18...${BUILD_ARGS:+ (no cache)}"
+docker build $BUILD_ARGS --build-arg POSTGRES_IMAGE=postgres:18.4-alpine -t "carapamail-postgres:18" postgres/
 
 # CVE scan
 scan_image() {
@@ -46,7 +50,8 @@ scan_image() {
 
 scan_image "carapamail:latest"
 scan_image "snappymail:latest"
-scan_image "postgres:17-alpine"
+scan_image "carapamail-postgres:17"
+scan_image "carapamail-postgres:18"
 
 echo ""
 echo "Done."

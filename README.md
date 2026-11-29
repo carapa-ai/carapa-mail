@@ -454,7 +454,7 @@ curl -X POST http://localhost:3200/rules \
 ./build.sh --no-cache
 ```
 
-The build script also runs a CVE scan (via Docker Scout or Trivy) if available.
+The script builds `carapamail:latest`, `snappymail:latest` and the patched `carapamail-postgres:17` / `:18` images (from `postgres/`), then runs a CVE scan on all of them (via Docker Scout or Trivy) if available.
 
 ### Start / Stop
 

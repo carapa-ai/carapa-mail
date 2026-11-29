@@ -33,7 +33,7 @@ Two independent breaking changes stack up between 17 and 18:
 
 | | `docker-compose.postgres.yml` (PG17) | `docker-compose.postgres18.yml` (PG18) |
 |---|---|---|
-| image | `postgres:17-alpine` | `postgres:18.4-alpine` |
+| image | `carapamail-postgres:17` (built from `postgres:17-alpine`) | `carapamail-postgres:18` (built from `postgres:18.4-alpine`) |
 | volume mount | `pgdata:/var/lib/postgresql/data` | `pgdata18:/var/lib/postgresql` |
 | `PGDATA` | image default (`…/data`) | image default (`…/18/docker`) — **not overridden** |
 
@@ -120,10 +120,9 @@ You can also delete the `carapamail-pg17-*.sql` dump files at that point.
 ## Note on the gosu CVEs
 
 The original reason this came up was a batch of Go-stdlib CVEs in
-`/usr/local/bin/gosu` inside the postgres image. Those live in **upstream
-postgres**, in a binary the entrypoint genuinely needs (it drops root → the
-`postgres` user), so they can't simply be removed. They're also not reachable in
-practice — gosu only does `setuid`/`exec` and never exercises the vulnerable
-TLS/URL/x509 code paths. After migrating, re-scan PG18 (`./build.sh` or
-`trivy image postgres:18.4-alpine`); if the same gosu version ships, the finding
-is best handled with a documented `.trivyignore` rather than a code change.
+`/usr/local/bin/gosu` inside the upstream postgres image (CVE-2025-68121 and
+others). Both compose files now build a patched image from `postgres/Dockerfile`
+instead: Alpine packages are upgraded, `gosu` is deleted, and the entrypoint's
+single `gosu postgres …` call is switched to Alpine's `su-exec`. Re-scan with
+`./build.sh` (builds and scans `carapamail-postgres:17` and `:18`) or
+`trivy image carapamail-postgres:18`.
