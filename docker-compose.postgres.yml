@@ -49,7 +49,9 @@ services:
           pids: 128
 
   postgres:
-    image: postgres:17-alpine
+    # postgres:17-alpine with gosu replaced by su-exec and packages upgraded
+    build: ./postgres
+    image: carapamail-postgres:17
     restart: unless-stopped
     read_only: true
     cap_drop:

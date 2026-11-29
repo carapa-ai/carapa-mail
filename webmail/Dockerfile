@@ -4,7 +4,7 @@
 #
 # Build: docker build -t snappymail:latest webmail/
 # ──────────────────────────────────────────────────────────────────
-FROM php:8.3-fpm-alpine3.21 AS base
+FROM php:8.3-fpm-alpine3.23 AS base
 
 ARG SNAPPYMAIL_VERSION=2.38.2
 
@@ -13,7 +13,7 @@ LABEL org.opencontainers.image.title="snappymail" \
       org.opencontainers.image.version="${SNAPPYMAIL_VERSION}"
 
 # ── System packages ──────────────────────────────────────────────
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache && apk add --no-cache \
     ca-certificates \
     nginx \
     supervisor \
