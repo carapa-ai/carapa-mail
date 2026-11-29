@@ -37,6 +37,12 @@ test('upgrade consolidates all-account manual copies, preserves private scopes, 
     expect(await isWhitelisted('one', 'news@sub.shared.example.com', db)).toBe(true);
     expect(await isWhitelisted('one', 'news@notshared.example.com', db)).toBe(false);
     expect(await isWhitelisted('one', 'news@shared.example.com.evil.test', db)).toBe(false);
+    expect(await isWhitelisted('one', 'Private Person <PRIVATE@example.com>', db)).toBe(true);
+    expect(await isWhitelisted('two', 'Private Person <private@example.com>', db)).toBe(false);
+    expect(await isWhitelisted('one', 'Some One <news@sub.shared.example.com>', db)).toBe(true);
+    for (const bad of ['', 'private@example.com\nnews@shared.example.com', 'private@example.com, news@shared.example.com']) {
+      expect(await isWhitelisted('one', bad, db)).toBe(false);
+    }
     expect(await db.query('SELECT * FROM message_scans')).toEqual([{ context: 'inbound', action: 'pass' }, { context: 'outbound', action: 'reject' }]);
   } finally { await db.close(); }
 });

@@ -9,6 +9,7 @@ import type { DbAdapter, Dialect } from './adapter.js';
 import { runMigrations } from './migrations.js';
 import { saveSenderBlock, purgeSenderQuarantine } from './sender-block.js';
 import { whitelistDomainCandidates } from '../email/whitelist-match.js';
+import { senderAddress } from '../email/sender.js';
 
 let adapter: DbAdapter;
 let dialect: Dialect;
@@ -249,7 +250,9 @@ export async function addToWhitelist(accountId: string, type: 'email' | 'domain'
 }
 
 export async function isWhitelisted(accountId: string, email: string, db: DbAdapter = adapter): Promise<boolean> {
-  const cleanEmail = email.toLowerCase();
+  // Accept a From header value ("Name <addr>") as well as a bare address.
+  const cleanEmail = senderAddress(email);
+  if (!cleanEmail) return false;
   const domains = whitelistDomainCandidates(cleanEmail);
 
   // Check for exact email match
