@@ -278,7 +278,7 @@ export function registerTools(
 
   tool(
     'carapamail_read_email',
-    'Read a specific email by UID. Returns full headers, text body (including flagged state), and attachment metadata.',
+    'Read a specific email by UID. Returns full headers, text body, flagged state, and attachment metadata.',
     {
       uid: z.coerce.number().describe('Email UID number'),
       folder: z.string().optional().describe('IMAP folder path (default: INBOX)'),
