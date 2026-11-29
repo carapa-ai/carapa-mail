@@ -3,7 +3,7 @@
 import { expect, test, describe, mock, beforeEach, afterEach } from 'bun:test';
 import * as realConfig from '../config.js';
 
-mock.module('../config.js', () => ({
+const mockConfig = {
   ...realConfig,
   AI_FILTER_BACKEND: 'jev',
   JEV_URL: 'http://jev.test',
@@ -14,7 +14,9 @@ mock.module('../config.js', () => ({
   JEV_CHUNK_TOKENS: 350,
   FILTER_TIMEOUT: 200,
   AI_FEATURES_ENABLED: true,
-}));
+  JEV_REQUIRE_SIGNAL_FOR_QUARANTINE: true,
+};
+mock.module('../config.js', () => mockConfig);
 mock.module('../accounts.js', () => ({ getAccountById: mock(() => null) }));
 
 import { jevToDecision, jevDecide, jevSystemOne, buildJevQuestions, checkJevConnection } from './jev-filter.js';
@@ -44,6 +46,34 @@ describe('jevToDecision', () => {
   test('mid probability floors to quarantine, never lowers model action', () => {
     expect(jevToDecision(ans('pass', { malware: 0.6 }), 'inbound').action).toBe('quarantine');
     expect(jevToDecision(ans('reject', { malware: 0.6 }), 'inbound').action).toBe('reject');
+  });
+  describe('quarantine choice needs a supporting threat signal', () => {
+    afterEach(() => { mock.module('../config.js', () => mockConfig); });
+
+    test('quarantine choice with all threat probes below threshold passes and says so', () => {
+      const d = jevToDecision(ans('quarantine', { phishing: 0.1, scam: 0.2, malware: 0.01, prompt_injection: 0.05, unsolicited_bulk: 0.1 }), 'inbound');
+      expect(d.action).toBe('pass');
+      expect(d.reason).toBe('JEV: no threat signals — model: quarantine, no supporting signal → pass');
+    });
+    test('spam signal alone does not support a quarantine choice', () => {
+      const d = jevToDecision(ans('quarantine', { unsolicited_bulk: 0.95 }), 'inbound');
+      expect(d.action).toBe('pass');
+      expect(d.categories).toEqual(['spam']);
+    });
+    test('threat probe at/above category threshold keeps quarantine for quarantine and pass choices', () => {
+      expect(jevToDecision(ans('quarantine', { scam: 0.6 }), 'inbound').action).toBe('quarantine');
+      expect(jevToDecision(ans('pass', { scam: 0.6 }), 'inbound').action).toBe('quarantine');
+    });
+    test('reject choice without signals and reject-level probe still reject', () => {
+      expect(jevToDecision(ans('reject'), 'inbound').action).toBe('reject');
+      expect(jevToDecision(ans('quarantine', { phishing: 0.9 }), 'inbound').action).toBe('reject');
+    });
+    test('JEV_REQUIRE_SIGNAL_FOR_QUARANTINE=false trusts the quarantine choice alone', () => {
+      mock.module('../config.js', () => ({ ...mockConfig, JEV_REQUIRE_SIGNAL_FOR_QUARANTINE: false }));
+      const d = jevToDecision(ans('quarantine', { phishing: 0.1 }), 'inbound');
+      expect(d.action).toBe('quarantine');
+      expect(d.reason).toBe('JEV: no threat signals — model: quarantine');
+    });
   });
   test('unsolicited_bulk maps to spam and does not trigger the floor', () => {
     const d = jevToDecision(ans('pass', { unsolicited_bulk: 0.95 }), 'inbound');

@@ -67,6 +67,8 @@ export const JEV_ENDPOINT = process.env.JEV_ENDPOINT || '/v1/systemone';
 export const JEV_REDACT_PII = process.env.JEV_REDACT_PII !== 'false';
 export const JEV_CATEGORY_THRESHOLD = parseFloat(process.env.JEV_CATEGORY_THRESHOLD || '0.5');
 export const JEV_REJECT_THRESHOLD = parseFloat(process.env.JEV_REJECT_THRESHOLD || '0.85');
+/** A model `quarantine` choice with no threat category at/above JEV_CATEGORY_THRESHOLD is downgraded to pass (default true; false = trust the choice alone). */
+export const JEV_REQUIRE_SIGNAL_FOR_QUARANTINE = process.env.JEV_REQUIRE_SIGNAL_FOR_QUARANTINE !== 'false';
 export const JEV_CHUNK_TOKENS = parseInt(process.env.JEV_CHUNK_TOKENS || '350', 10);
 
 // Per-account webhooks: allowed destinations as `host` (any port) or `host:port`. Empty = webhooks disabled.

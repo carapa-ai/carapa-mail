@@ -202,6 +202,7 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `JEV_ENDPOINT` | `/v1/systemone` | Decision path appended to `JEV_URL` |
 | `JEV_REDACT_PII` | `true` | Redact PII/secrets before sending to JEV. Keep `true` for any cloud server; set `false` only for a truly local one |
 | `JEV_CATEGORY_THRESHOLD` | `0.5` | Probability at which a threat category is reported (and the verdict is floored to quarantine) |
+| `JEV_REQUIRE_SIGNAL_FOR_QUARANTINE` | `true` | A model `quarantine` choice with no threat probe (phishing, scam, malware, prompt injection, …) at or above `JEV_CATEGORY_THRESHOLD` is downgraded to `pass`; `unsolicited_bulk` does not count as a signal. Set `false` to quarantine on the model's choice alone. A `reject` choice is unaffected |
 | `JEV_REJECT_THRESHOLD` | `0.85` | Probability at which a threat forces `reject` |
 | `JEV_CHUNK_TOKENS` | `350` | Chunk size for JEV requests (smaller than the LLM backend for Laya's small context; hosted models accept much more) |
 | `AGENT_CHUNK_TOKENS` | `0` | If > 0, large emails are split into chunks of ~N tokens for independent analysis (e.g. `4000`) |

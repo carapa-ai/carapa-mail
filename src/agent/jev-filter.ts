@@ -174,12 +174,17 @@ export function jevToDecision(resp: JevResponse, context: JevContext): FilterDec
   }
   const escalated = ACTION_SEVERITY[floor] > ACTION_SEVERITY[action];
   if (escalated) action = floor;
+  // The free `action` choice alone must not quarantine: without a threat signal it is unsupported.
+  const unsupported = config.JEV_REQUIRE_SIGNAL_FOR_QUARANTINE && actionAnswer.choice === 'quarantine' && floor === 'pass';
+  if (unsupported) action = 'pass';
 
   const signals = Object.entries(probs)
     .filter(([, p]) => p >= config.JEV_CATEGORY_THRESHOLD)
     .map(([id, p]) => `${CATEGORY_ALIAS[id] ?? id} p=${fmt(p)}`);
   let reason = signals.length > 0 ? signals.join('; ') : 'no threat signals';
-  reason += escalated ? ` — threat floor: ${action}` : ` — model: ${action}`;
+  if (escalated) reason += ` — threat floor: ${action}`;
+  else if (unsupported) reason += ` — model: quarantine, no supporting signal → pass`;
+  else reason += ` — model: ${action}`;
 
   const confidence = actionAnswer.answer_confidence ?? actionAnswer.confidence;
   return {
