@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to CarapaMail are listed here. Versions follow [Semantic Versioning](https://semver.org/) pre-release numbering during the beta.
+
+## [0.9.0-beta.5] - 2026-11-29
+
+Changes since the public 0.9.0-beta.4 release.
+
+### Added
+
+- **Language filter** — `INBOUND_ALLOWED_SCRIPTS` (e.g. `Latin`) quarantines human inbound mail written mostly in other Unicode scripts (Chinese, Japanese, Korean, Cyrillic, …) as `foreign_language`, before any AI call. Threshold via `INBOUND_FOREIGN_SCRIPT_SHARE` (default `0.3`). Rules and whitelisted senders bypass it.
+- **Per-account webhooks** — each account can POST a metadata-only `mail.received` event (CarapaBrain `/events` envelope) for every new inbound mail that passed the filter. Optional bearer token stored encrypted; destinations restricted by `WEBHOOK_ALLOWED_HOSTS`; up to 3 delivery attempts, final failures written to the audit log. Configurable in the setup UI.
+- **MCP `carapamail_save_draft`** — saves a new mail or reply in the account's Drafts folder without sending it. Gated by a new per-account **MCP: save drafts** permission (off by default, independent of MCP send). `DRAFTS_FOLDER` sets the fallback folder.
+- **MCP `carapamail_mark_flagged`** — star or unstar mails by UID. List, search and read results now include `flagged`, and `carapamail_list_emails` / `carapamail_search` accept a `flagged` filter.
+- **Docker secret for the encryption key** — the `carapa_mail_encryption_key` secret is honoured on fresh installs; existing installs keep `store/.encryption-key` (a warning is logged if the two differ).
+
+### Security
+
+- PostgreSQL images are now built locally (`postgres/Dockerfile`, tagged `carapamail-postgres:17` / `:18`) from the official Alpine images, with Alpine packages upgraded and `gosu` replaced by `su-exec`. The upstream `gosu` binary is built with an old Go toolchain (CVE-2025-68121 and others). Both PostgreSQL compose files use this image; `docker compose up` builds it on first start.
+- SnappyMail webmail image moved to `php:8.3-fpm-alpine3.23` and upgrades Alpine packages at build time.
+- Dependency overrides raised for vulnerable transitive packages (`@hono/node-server` 2.x, `qs` 6.16.1+, `body-parser`, `fast-uri`, `form-data`, `ip-address`, `proxy-addr`).
+
+### Fixed
+
+- Compose files mounted the LLM key secret as `anthropic_auth_token` while CarapaMail reads `anthropic_api_key`, so the secret was ignored. The secret is now declared as `anthropic_api_key`.
+- Yahoo IMAP connections dropped about every five minutes because of a corrupted COMPRESS=DEFLATE stream; compression is now disabled for Yahoo hosts only.
+
+### Changed
+
+- Dependencies updated (`@modelcontextprotocol/sdk` 1.32, `imapflow` 1.7, `mailparser` 3.14, `nodemailer` 10, `pg` 8.23, `smtp-server` 3.21) with security overrides for transitive packages.
+- README: Docker secrets setup (UID 1000 ownership, encryption key order), PostgreSQL 18 compose file, webhooks, language filter, MCP permissions and upgrade notes.
+
+### Removed
+
+- Login with CarapaMail passwords still stored in the legacy encrypted format, and detection of pre-`schema_version` SQLite databases. Earlier versions migrated both automatically; when upgrading from a much older version, run 0.9.0-beta.4 once and log in with each account first, or set a new password in `/setup`.
+
+[0.9.0-beta.5]: https://github.com/carapa-ai/carapa-mail/releases/tag/v0.9.0-beta.5

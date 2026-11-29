@@ -211,6 +211,8 @@ Accounts are managed through the setup UI at `/setup` (or via the `/api/accounts
 | `TLS_KEY_PATH` | — | Path to custom PEM private key |
 | `INBOUND_SCAN` | `true` | `false` = disable background IMAP IDLE scanner (Layer 1) |
 | `INBOUND_SCAN_INTERVAL` | `60000` | Polling fallback interval (ms) when IMAP IDLE is unavailable |
+| `INBOUND_ALLOWED_SCRIPTS` | — | [Language filter](#language-filter): comma-separated Unicode script names (e.g. `Latin` or `Latin,Cyrillic`). Empty = off |
+| `INBOUND_FOREIGN_SCRIPT_SHARE` | `0.3` | Share (0..1) of letters in other scripts at which the language filter quarantines a message |
 | `DKIM_VERIFY` | `false` | `true` = penalize emails missing DKIM/SPF authentication headers |
 | `HEADER_ANALYSIS_ENABLED` | `true` | AI-powered header forensic analysis for inbound emails. Detects spoofing, relay anomalies, and authentication bypasses. Adds an extra API call per inbound email |
 | `STRIP_REMOTE_IMAGES` | `false` | `true` = block all remote images in HTML emails. Tracking pixel removal is always on |
@@ -259,6 +261,15 @@ MAX_PARALLEL_AI_CALLS=8
 
 Notes: per-account custom prompts are ignored (a one-time warning is logged); URLs are replaced by `[link N]` placeholders and judged deterministically by the URL scanner instead of by the model; the LLM header-audit pass is skipped (authenticity signals are computed locally). There is no health endpoint, so startup does not probe the server — run `bun run test:jev` to verify credentials and accuracy.
 
+### Language filter
+
+Set `INBOUND_ALLOWED_SCRIPTS` (e.g. `Latin`) to quarantine inbound mail you cannot read. If the share of letters written in other Unicode scripts (Chinese, Japanese, Korean, Cyrillic, Arabic, …) reaches `INBOUND_FOREIGN_SCRIPT_SHARE` (default `0.3`) in the subject (at least 3 such letters) or in subject and text together (at least 10), the message is quarantined with the category `foreign_language`. URLs and email addresses are not counted, and the minimum letter counts keep a stray foreign name or signature from tripping it.
+
+- The check is deterministic and runs before any AI call, so it costs nothing and also works in Lite Mode (`AI_FEATURES_ENABLED=false`).
+- It applies to the human inbound context only (inbound scanner and IMAP proxy). Mail read by agents through MCP is not language-filtered.
+- Explicit rules and whitelisted senders bypass it.
+- An unknown script name disables the filter and logs a warning.
+
 ## Filter prompts
 
 Administrators can use **Block sender** on an inbound quarantine entry. The confirmation dialog defaults to the exact sender; selecting **Block domain** expands the rule and deletion to the displayed base domain and all its subdomains. Domain boundaries use the Public Suffix List, including private suffixes, so `random.example.co.uk` targets `example.co.uk`, not `co.uk`. After confirmation, the global inbound Block rule is saved, matching quarantine entries across all connected accounts are removed, and the list refreshes. This local cleanup does not depend on IMAP connectivity. Existing matching mailbox messages across every selectable folder of all connected accounts are deleted by a background job. The quarantine page shows account progress and the completion/partial-failure result. Regular account users cannot invoke or inspect these jobs.
@@ -302,8 +313,9 @@ MCP clients must authenticate with `Authorization: Bearer <token>`. The token is
 
 Each account has MCP permission flags (configurable in the setup UI):
 
-- **MCP read** — allows listing folders, reading emails, searching, deleting, and moving messages
+- **MCP read** — allows listing folders, reading and searching emails, downloading attachments, marking messages read or flagged, and moving messages
 - **MCP send** — allows composing and sending emails through the account
+- **MCP delete** — allows deleting messages. Off by default
 - **MCP: save drafts** — allows saving a mail (new or reply) in the account's Drafts folder without sending it. Off by default; independent of **MCP send** (neither grants the other)
 
 A token grants access only to accounts where it is set. Within those accounts, operations are further gated by the per-account flags.
@@ -320,8 +332,9 @@ A token grants access only to accounts where it is set. Within those accounts, o
 | `carapamail_search` | Search emails with field/date filters (paginated; items include `flagged`, optional `flagged` filter as in `carapamail_list_emails`) |
 | `carapamail_send` | Compose and send an email (goes through outbound filter) |
 | `carapamail_save_draft` | Save a draft (new mail or reply, same arguments as `carapamail_send`) in the account's Drafts folder. Nothing is sent and the outbound filter is not involved; the user reviews and sends it from their mail client. Appended with `\Draft` + `\Seen` to the `\Drafts` special-use folder, else `DRAFTS_FOLDER` (created if missing). Returns `{ folder, uid, messageId }` (`uid` is `null` when the server does not report APPENDUID) |
+| `carapamail_mark_read` | Mark emails read or unread by UID (`uids` 1..100, `seen: boolean`, optional `folder`, default INBOX). Needs MCP read permission |
 | `carapamail_mark_flagged` | Star (`\Flagged`) or unstar emails by UID (`uids` 1..100, `flagged: boolean`, optional `folder`, default INBOX). Needs MCP read permission. Returns `{ updated, flagged }`; `carapamail_read_email` also returns `flagged` |
-| `carapamail_delete` | Delete emails by UID (bulk) |
+| `carapamail_delete` | Delete emails by UID (bulk). Needs MCP delete permission |
 | `carapamail_move` | Move emails to another folder (bulk) |
 | `carapamail_stats` | Get filtering statistics |
 
@@ -398,7 +411,7 @@ Rules are evaluated before the AI agent, in priority order. Rule types:
 
 `match_pattern` is a regex (case-insensitive). `direction` controls when the rule applies: `inbound`, `outbound`, or `both` (default).
 
-**Decision priority (inbound):** explicit rules → auto-whitelist → log-only mode → AI filter.
+**Decision priority (inbound):** explicit rules → auto-whitelist → log-only mode → language filter (if enabled) → AI filter.
 **Decision priority (outbound):** DLP (secrets scan) → explicit rules → log-only mode → AI filter.
 
 Rules always take precedence over auto-whitelisting — a `block` rule will override a whitelisted sender.
@@ -464,8 +477,8 @@ Four Docker Compose files are in the repository root:
 | File | Purpose |
 |------|---------|
 | `docker-compose.yml` | CarapaMail with SQLite (default, single container) |
-| `docker-compose.postgres.yml` | CarapaMail + PostgreSQL 17 (volume `pgdata`) |
-| `docker-compose.postgres18.yml` | CarapaMail + PostgreSQL 18 (volume `pgdata18`), for fresh installs |
+| `docker-compose.postgres.yml` | CarapaMail + PostgreSQL 17 (volume `pgdata`, image built from `postgres/`) |
+| `docker-compose.postgres18.yml` | CarapaMail + PostgreSQL 18 (volume `pgdata18`, image built from `postgres/`), for fresh installs |
 | `docker-compose.webmail.yml` | Optional SnappyMail overlay, combined with one of the files above (`-f docker-compose.yml -f docker-compose.webmail.yml`) |
 
 Pick one database file; add the webmail file on top if you want it.
@@ -550,7 +563,7 @@ CarapaMail waits for PostgreSQL to pass its healthcheck before starting. The dat
 
 ### PostgreSQL 18
 
-Use `docker-compose.postgres18.yml` for **fresh installs** that have no existing PostgreSQL data. It runs `postgres:18.4-alpine` on a separate volume, `pgdata18`. PostgreSQL 18 moved `PGDATA` to `/var/lib/postgresql/<major>/docker`, so this file mounts the parent `/var/lib/postgresql`.
+Use `docker-compose.postgres18.yml` for **fresh installs** that have no existing PostgreSQL data. It runs `carapamail-postgres:18` (built from `postgres:18.4-alpine`, see [Security hardening](#security-hardening)) on a separate volume, `pgdata18`. PostgreSQL 18 moved `PGDATA` to `/var/lib/postgresql/<major>/docker`, so this file mounts the parent `/var/lib/postgresql`.
 
 ```bash
 # Create secrets/ and .env as shown above, including secrets/carapa_mail_postgres
@@ -572,6 +585,7 @@ All compose files apply the same hardening:
 - **Healthcheck** — automatic container health monitoring via `/health` endpoint
 - **Resource limits** — memory and PID caps prevent runaway processes
 - **PostgreSQL not exposed** — only reachable by carapamail over the internal Docker network
+- **Patched PostgreSQL image** — `postgres/Dockerfile` rebuilds the official Alpine image with upgraded packages and `su-exec` in place of the outdated `gosu` binary (CVE-2025-68121). Compose builds it on first start; rebuild with `docker compose -f <file> build postgres` to pick up new patch releases
 
 ### Ports
 
@@ -626,6 +640,8 @@ src/
     migrations.ts       — version-based migration runner
   types.ts              — shared types
   inbound-scanner.ts    — per-account IMAP IDLE + poll scanner
+  webhook.ts            — per-account webhook delivery (mail.received events, retries)
+  imap-options.ts       — per-host ImapFlow options (COMPRESS=DEFLATE off for Yahoo)
   smtp/
     server.ts           — SMTP server (auth-based account routing)
     handler.ts          — parse → inspect → relay/quarantine
@@ -647,6 +663,7 @@ src/
     dlp-scanner.ts      — DLP scoring engine
     secret-scanner.ts   — entropy-based secret/API key detection
     redactor.ts         — PII + secret masking before AI calls
+    script-filter.ts    — language filter (INBOUND_ALLOWED_SCRIPTS)
   http/
     server.ts           — admin HTTP server
     routes.ts           — REST endpoints + account CRUD API
@@ -665,6 +682,16 @@ prompts/
 ```
 
 ## Troubleshooting
+
+### Upgrading from an older version
+
+- **LLM key secret name fixed.** The compose files mounted the LLM key as `/run/secrets/anthropic_auth_token`, but CarapaMail reads `/run/secrets/anthropic_api_key`, so the secret was ignored and only an `ANTHROPIC_AUTH_TOKEN` env value worked. The secret is now declared as `anthropic_api_key`. If you maintain your own compose file, rename the secret there too.
+- **Legacy upgrade paths removed.** Pre-`schema_version` SQLite databases are no longer detected, and CarapaMail passwords still stored in the old encrypted format no longer log in. Both were converted automatically by earlier versions (password on first login). If you skip versions, start 0.9.0-beta.4 once and log in with each account first, or set a new CarapaMail password in `/setup`.
+- **New `mcp_draft_enabled` and webhook columns** are added by migrations 13 and 14 on startup; nothing to do.
+
+### Yahoo connections dropping every few minutes
+
+Yahoo's IMAP servers corrupt the COMPRESS=DEFLATE stream (zlib "invalid distance too far back"), which used to drop the connection about every five minutes. CarapaMail now disables IMAP compression for `*.yahoo.*` hosts automatically (inbound scanner and MCP client); all other hosts keep it.
 
 ### LAN access (connecting from another device on the network)
 
