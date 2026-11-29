@@ -4,7 +4,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { Readable } from 'node:stream';
 import { simpleParser } from 'mailparser';
 import { buildOutboundMessage } from './outbound-message.js';
-import { appendDraft, getMessage, markMessagesRead } from './imap-client.js';
+import { appendDraft, getMessage, listMessages, markMessagesFlagged, markMessagesRead } from './imap-client.js';
 import { registerTools } from './tools.js';
 import type { Account } from '../accounts.js';
 
@@ -103,6 +103,74 @@ describe('mail client support', () => {
       markMessagesRead('INBOX', [12], true, 'account-a', client),
     ).rejects.toThrow('offline');
     expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  test('changes Flagged using UIDs under the mailbox lock and releases on failures', async () => {
+    const release = mock(() => {});
+    const add = mock(async () => true);
+    const remove = mock(async () => true);
+    const lock = mock(async () => ({ release }));
+    const client = mock(async (_account?: string) => ({
+      getMailboxLock: lock,
+      messageFlagsAdd: add,
+      messageFlagsRemove: remove,
+    })) as unknown as NonNullable<Parameters<typeof markMessagesFlagged>[4]>;
+    expect(await markMessagesFlagged('INBOX', [3, 4], true, 'account-a', client)).toBe(2);
+    expect(await markMessagesFlagged('Archive', [3], false, 'account-b', client)).toBe(1);
+    expect(lock).toHaveBeenCalledWith('Archive');
+    expect(add).toHaveBeenCalledWith([3, 4], ['\\Flagged'], { uid: true });
+    expect(remove).toHaveBeenCalledWith([3], ['\\Flagged'], { uid: true });
+    add.mockImplementation(async () => false);
+    await expect(markMessagesFlagged('INBOX', [3], true, 'account-a', client)).rejects.toThrow('flagged state');
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  test('list with flagged filter runs a UID search and pages newest first over matches only', async () => {
+    const release = mock(() => {});
+    const search = mock(async (_q: unknown, _o: unknown) => [5, 9, 12, 20, 31]);
+    const fetch = mock((uids: number[], _q: unknown, _o: unknown) =>
+      (async function* () {
+        for (const uid of uids) {
+          yield { uid, flags: new Set(['\\Flagged']), envelope: { subject: `m${uid}` }, bodyStructure: {} };
+        }
+      })(),
+    );
+    const client = (async () => ({
+      mailbox: { exists: 500 },
+      getMailboxLock: async () => ({ release }),
+      search,
+      fetch,
+    })) as unknown as NonNullable<Parameters<typeof listMessages>[5]>;
+    const p1 = await listMessages('INBOX', 2, 1, 'a', true, client);
+    expect(search).toHaveBeenCalledWith({ all: true, flagged: true }, { uid: true });
+    expect(fetch.mock.calls[0][0]).toEqual([20, 31]);
+    expect(p1).toMatchObject({ total: 5, totalPages: 3, hasMore: true });
+    expect(p1.items.map(i => i.uid)).toEqual([31, 20]);
+    expect(p1.items[0].flagged).toBe(true);
+    const p3 = await listMessages('INBOX', 2, 3, 'a', false, client);
+    expect(search).toHaveBeenLastCalledWith({ all: true, flagged: false }, { uid: true });
+    expect(p3.items.map(i => i.uid)).toEqual([5]);
+    expect(p3.hasMore).toBe(false);
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  test('carapamail_mark_flagged keeps token and receive-permission boundaries', async () => {
+    const handlers = new Map<string, (args: unknown) => Promise<any>>();
+    const resolve = (id: string | undefined) =>
+      id === 'forbidden' ? ({ id, mcpReceiveEnabled: true } as Account) : undefined;
+    registerTools(
+      { tool: (name: string, _d: string, _s: unknown, h: (args: unknown) => Promise<any>) => handlers.set(name, h) } as any,
+      ['allowed'],
+      'http://mail.test',
+      resolve,
+    );
+    const mark = handlers.get('carapamail_mark_flagged')!;
+    const wrong = await mark({ account: 'forbidden', uids: [1], flagged: true });
+    expect(wrong.isError).toBe(true);
+    expect(wrong.content[0].text).toContain('not accessible with this token');
+    const disabled = await mark({ account: 'allowed', uids: [1], flagged: true });
+    expect(disabled.isError).toBe(true);
+    expect(disabled.content[0].text).toContain('access disabled');
   });
 
   test('new MCP flag tool retains token and receive-permission boundaries', async () => {

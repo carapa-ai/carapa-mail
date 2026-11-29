@@ -1,6 +1,6 @@
 // Required Notice: Copyright Regun Software SRL (https://carapa.ai)
 
-import { ImapFlow } from 'imapflow';
+import { ImapFlow, type FetchMessageObject } from 'imapflow';
 import { IMAP_PROXY_PORT } from '../config.js';
 import { getAllAccounts, getAccountById, getAccountByEmail, type Account } from '../accounts.js';
 import { sanitizeBody, sanitizeHtml } from '../imap/sanitizer.js';
@@ -109,6 +109,7 @@ export interface EmailSummary {
   subject: string;
   date: string;
   seen: boolean;
+  flagged: boolean;
   attachment_count: number;
 }
 
@@ -178,10 +179,53 @@ export interface PaginatedResult<T> {
   hasMore: boolean;
 }
 
-export async function listMessages(folder: string, limit: number, page: number, accountId?: string): Promise<PaginatedResult<EmailSummary>> {
-  const c = await getClient(accountId);
+function toSummary(msg: FetchMessageObject): EmailSummary {
+  return {
+    uid: msg.uid,
+    from: formatAddress(msg.envelope?.from),
+    to: formatAddress(msg.envelope?.to),
+    subject: msg.envelope?.subject || '',
+    date: msg.envelope?.date?.toISOString() || '',
+    seen: msg.flags?.has('\\Seen') || false,
+    flagged: msg.flags?.has('\\Flagged') || false,
+    attachment_count: findAttachments(msg.bodyStructure).length,
+  };
+}
+
+/** Page over a UID search result (ascending UIDs), newest first. Caller holds the mailbox lock. */
+async function fetchUidPage(c: ImapFlow, uids: number[], limit: number, page: number): Promise<PaginatedResult<EmailSummary>> {
+  if (uids.length === 0) return { items: [], total: 0, page, totalPages: 1, hasMore: false };
+
+  const total = uids.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  // UIDs are in ascending order; slice from end for newest-first pagination
+  const end = total - (page - 1) * limit;
+  const start = Math.max(0, end - limit);
+  if (end <= 0) return { items: [], total, page, totalPages, hasMore: false };
+
+  const messages: EmailSummary[] = [];
+  for await (const msg of c.fetch(uids.slice(start, end), { envelope: true, flags: true, bodyStructure: true, uid: true }, { uid: true })) {
+    messages.push(toSummary(msg));
+  }
+  return { items: messages.reverse(), total, page, totalPages, hasMore: page < totalPages };
+}
+
+export async function listMessages(
+  folder: string,
+  limit: number,
+  page: number,
+  accountId?: string,
+  flagged?: boolean,
+  clientForAccount: typeof getClient = getClient,
+): Promise<PaginatedResult<EmailSummary>> {
+  const c = await clientForAccount(accountId);
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
+    if (flagged !== undefined) {
+      const uids = await c.search({ all: true, flagged }, { uid: true });
+      return await fetchUidPage(c, uids || [], limit, page);
+    }
     const total = c.mailbox ? c.mailbox.exists : 0;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     if (total === 0) return { items: [], total: 0, page, totalPages: 1, hasMore: false };
@@ -193,15 +237,7 @@ export async function listMessages(folder: string, limit: number, page: number, 
 
     const messages: EmailSummary[] = [];
     for await (const msg of c.fetch(`${start}:${end}`, { envelope: true, flags: true, bodyStructure: true, uid: true })) {
-      messages.push({
-        uid: msg.uid,
-        from: formatAddress(msg.envelope?.from),
-        to: formatAddress(msg.envelope?.to),
-        subject: msg.envelope?.subject || '',
-        date: msg.envelope?.date?.toISOString() || '',
-        seen: msg.flags?.has('\\Seen') || false,
-        attachment_count: findAttachments(msg.bodyStructure).length,
-      });
+      messages.push(toSummary(msg));
     }
     // Return newest first
     return { items: messages.reverse(), total, page, totalPages, hasMore: page < totalPages };
@@ -266,6 +302,7 @@ export async function getMessage(folder: string, uid: number, accountId?: string
         subject: msg.envelope?.subject || '',
         date: msg.envelope?.date?.toISOString() || '',
         seen: msg.flags?.has('\\Seen') || false,
+        flagged: msg.flags?.has('\\Flagged') || false,
         body_text: bodyText,
         attachments,
         attachment_count: attachments.length,
@@ -305,8 +342,10 @@ export async function searchMessages(
   limit: number,
   page: number = 1,
   accountId?: string,
+  flagged?: boolean,
+  clientForAccount: typeof getClient = getClient,
 ): Promise<PaginatedResult<EmailSummary>> {
-  const c = await getClient(accountId);
+  const c = await clientForAccount(accountId);
   const lock = await c.getMailboxLock(folder, { readOnly: true });
   try {
     const searchQuery: any = {};
@@ -315,32 +354,9 @@ export async function searchMessages(
     else searchQuery[field] = query;
     if (since) searchQuery.since = new Date(since);
     if (before) searchQuery.before = new Date(before);
+    if (flagged !== undefined) searchQuery.flagged = flagged;
 
-    const uids = await c.search(searchQuery, { uid: true });
-    if (!uids || uids.length === 0) return { items: [], total: 0, page, totalPages: 1, hasMore: false };
-
-    const total = uids.length;
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-
-    // UIDs are in ascending order; slice from end for newest-first pagination
-    const end = total - (page - 1) * limit;
-    const start = Math.max(0, end - limit);
-    if (end <= 0) return { items: [], total, page, totalPages, hasMore: false };
-
-    const pageUids = uids.slice(start, end);
-    const messages: EmailSummary[] = [];
-    for await (const msg of c.fetch(pageUids, { envelope: true, flags: true, bodyStructure: true, uid: true }, { uid: true })) {
-      messages.push({
-        uid: msg.uid,
-        from: formatAddress(msg.envelope?.from),
-        to: formatAddress(msg.envelope?.to),
-        subject: msg.envelope?.subject || '',
-        date: msg.envelope?.date?.toISOString() || '',
-        seen: msg.flags?.has('\\Seen') || false,
-        attachment_count: findAttachments(msg.bodyStructure).length,
-      });
-    }
-    return { items: messages.reverse(), total, page, totalPages, hasMore: page < totalPages };
+    return await fetchUidPage(c, (await c.search(searchQuery, { uid: true })) || [], limit, page);
   } finally {
     lock.release();
   }
@@ -383,6 +399,20 @@ export async function markMessagesRead(folder: string, uids: number[], seen: boo
       ? await c.messageFlagsAdd(uids, ['\\Seen'], { uid: true })
       : await c.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
     if (!changed) throw new Error('Could not update message read state');
+    return uids.length;
+  } finally {
+    lock.release();
+  }
+}
+
+export async function markMessagesFlagged(folder: string, uids: number[], flagged: boolean, accountId?: string, clientForAccount: typeof getClient = getClient): Promise<number> {
+  const c = await clientForAccount(accountId);
+  const lock = await c.getMailboxLock(folder);
+  try {
+    const changed = flagged
+      ? await c.messageFlagsAdd(uids, ['\\Flagged'], { uid: true })
+      : await c.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
+    if (!changed) throw new Error('Could not update message flagged state');
     return uids.length;
   } finally {
     lock.release();
