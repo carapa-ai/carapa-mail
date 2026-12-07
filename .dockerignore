@@ -14,3 +14,7 @@ docker-compose*.yml
 .vscode
 push.sh
 bunfig.toml
+# Tests and their fixtures are not needed at runtime
+**/*.test.ts
+src/agent/large-test-file.txt
+src/agent/eval-concurrency.ts
