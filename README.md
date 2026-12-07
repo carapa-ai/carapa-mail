@@ -524,7 +524,10 @@ openssl rand -hex 32 | tr -d '\n' > secrets/carapa_mail_encryption_key
 openssl rand -hex 24 | tr -d '\n' > secrets/carapa_mail_postgres   # PostgreSQL variants only
 chmod 600 secrets/*
 
-echo "SECRETS_DIR=$PWD/secrets" > .env
+# .env.example sets BIND_HOST=0.0.0.0; without it the servers listen only inside the
+# container (default 127.0.0.1) and the published ports do not answer.
+cp .env.example .env
+echo "SECRETS_DIR=$PWD/secrets" >> .env
 
 # Last step: the container runs as UID 1000 and sees each secret with its host owner and mode.
 # Hand the files to UID 1000 (skip this if your host user is already UID 1000).
