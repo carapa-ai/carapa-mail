@@ -457,6 +457,20 @@ curl -X POST http://localhost:3200/rules \
 
 The script builds `carapamail:latest`, `snappymail:latest` and the patched `carapamail-postgres:17` / `:18` images (from `postgres/`), then runs a CVE scan on all of them (via Docker Scout or Trivy) if available.
 
+### Using the published images
+
+Instead of building, you can pull the released images from Docker Hub (amd64 only) and give them the local names the compose files use. Compose then starts them without building. Use the version of your checkout (`version` in `package.json`):
+
+```bash
+V=0.9.0-beta.6
+docker pull carapaai/carapa-mail:$V          && docker tag carapaai/carapa-mail:$V carapamail:latest
+docker pull carapaai/carapa-mail-webmail:$V  && docker tag carapaai/carapa-mail-webmail:$V snappymail:latest      # webmail only
+docker pull carapaai/carapa-mail-postgres:$V-pg17 && docker tag carapaai/carapa-mail-postgres:$V-pg17 carapamail-postgres:17   # PostgreSQL only
+docker pull carapaai/carapa-mail-postgres:$V-pg18 && docker tag carapaai/carapa-mail-postgres:$V-pg18 carapamail-postgres:18   # PostgreSQL 18 only
+```
+
+`docker compose up --build` (or `./build.sh`) rebuilds from source and replaces those local names again. Maintainers publish a release with `scripts/publish-images.sh --namespace <ns>` (dry run) and `--push` after `./build.sh`; it never logs in and refuses an image whose version label differs from `package.json`.
+
 ### Start / Stop
 
 Use `start.sh` to manage all configurations:

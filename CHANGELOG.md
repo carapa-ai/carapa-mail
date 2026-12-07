@@ -2,6 +2,21 @@
 
 All notable changes to CarapaMail are listed here. Versions follow [Semantic Versioning](https://semver.org/) pre-release numbering during the beta.
 
+## [0.9.0-beta.6] - 2026-12-07
+
+### Added
+
+- **Published Docker images** — `carapaai/carapa-mail`, `carapaai/carapa-mail-webmail` and the patched PostgreSQL images `carapaai/carapa-mail-postgres` (`<version>-pg17`, `<version>-pg18`) on Docker Hub, so an install can pull instead of build. `scripts/publish-images.sh` tags and pushes the locally built images; see "Using the published images" in the README.
+
+### Fixed
+
+- **JEV filter** — a model `quarantine` choice with no threat category at or above `JEV_CATEGORY_THRESHOLD` is now downgraded to `pass` instead of quarantining the mail; `unsolicited_bulk` does not count as a threat. `JEV_REQUIRE_SIGNAL_FOR_QUARANTINE=false` restores trusting the choice alone.
+- **Whitelist** — the background inbound scanner honours email whitelist entries for senders written with a display name (`Name <addr>`).
+
+### Security
+
+- `cross-spawn` 7.1.2 (CVE-2026-137197, CVE-2026-137198, CVE-2026-137199; Windows-only command injection) through a dependency override.
+
 ## [0.9.0-beta.5] - 2026-11-29
 
 Changes since the public 0.9.0-beta.4 release.
