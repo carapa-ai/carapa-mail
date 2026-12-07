@@ -197,6 +197,9 @@ if [[ "$WANT_WEBMAIL" -eq 1 || "$(state_get WEBMAIL)" == 1 ]]; then WEBMAIL=1; f
 if [[ -n "$STATE_DB" && "$STATE_DB" != "$DB" ]]; then
   die "this install uses $STATE_DB; switching to $DB would start with an empty database and does not move your data. Export it first (see README) and use a new --deploy-dir"
 fi
+if [[ -z "$STATE_DB" && "$DB" == sqlite ]] && docker volume inspect "${PROJECT}_pgdata${PG_MAJOR}" >/dev/null 2>&1; then
+  die "found a PostgreSQL $PG_MAJOR volume (${PROJECT}_pgdata${PG_MAJOR}) from an earlier CarapaMail install. Starting SQLite would show an empty install. Re-run with --postgres to keep using it, or pick a new --deploy-dir for a separate SQLite install"
+fi
 if [[ "$DB" == postgres ]]; then
   if [[ -n "$STATE_PG" && "$STATE_PG" != "$PG_MAJOR" ]]; then
     die "this install runs PostgreSQL $STATE_PG and this bundle ships PostgreSQL $PG_MAJOR. A major upgrade is not automatic: dump and restore by hand (see MIGRATION.md and migrate-to-pg18.sh in the repository), then retry"

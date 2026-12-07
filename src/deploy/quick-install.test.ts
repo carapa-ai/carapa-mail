@@ -191,6 +191,14 @@ describe('quick-install.sh', () => {
     expect(r.err).toContain('uses sqlite');
   });
 
+  test('refuses to start SQLite next to an existing PostgreSQL 18 volume', () => {
+    const r = run([], { STUB_VOLUMES: 'carapa-mail_pgdata18' });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('--postgres');
+    expect(dockerCalls()).not.toContain(' up ');
+    expect(run(['--postgres'], { STUB_VOLUMES: 'carapa-mail_pgdata18' }).code).toBe(0);
+  });
+
   test('refuses PostgreSQL 18 over a legacy PostgreSQL 17 volume', () => {
     const r = run(['--postgres'], { STUB_VOLUMES: 'carapa-mail_pgdata' });
     expect(r.code).toBe(1);
