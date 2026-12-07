@@ -4,6 +4,8 @@ All notable changes to CarapaMail are listed here. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.9.0-beta.7] - 2026-12-07
+
 ### Added
 
 - **Quick installer** — `bin/quick-install.sh` installs CarapaMail from Docker Hub without git: it creates the secrets, `.env` and a generated compose override, pulls the published images, starts the stack and waits for `/health`. It ships in the new `carapaai/carapa-mail-deploy:<version>` bundle image (compose files, prompts, installer, `MANIFEST.json`), built and pushed by `scripts/publish-images.sh`. Options: `--postgres`, `--webmail`, `--mcp`, `--lan`, `--deploy-dir`, `--secrets-dir`, `--image-namespace`. Re-running updates images and keeps `.env`, secrets and data. See "Quick install" in the README.

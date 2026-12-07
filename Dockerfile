@@ -20,7 +20,7 @@ ARG APP_UID=1000
 
 LABEL org.opencontainers.image.title="carapa-mail" \
       org.opencontainers.image.description="AI-powered SMTP + IMAP proxy with security scanning" \
-      org.opencontainers.image.version="0.9.0-beta.6"
+      org.opencontainers.image.version="0.9.0-beta.7"
 
 RUN apk upgrade --no-cache && apk add --no-cache bash ca-certificates libstdc++ libgcc wget openssl
 

@@ -456,7 +456,7 @@ curl -fsSL https://carapa.ai/install | bash -s -- mail
 Until that script is online, use the release bundle, a small `carapa-mail-deploy` image that carries the compose files, the prompts and the installer (the version is `version` in `package.json`; the bundle is extracted read-only and never written to):
 
 ```bash
-V=0.9.0-beta.6
+V=0.9.0-beta.7
 R=${INSTALL_DIR:-$HOME/carapa}/releases/carapa-mail-$V
 mkdir -p "$(dirname "$R")"
 cid=$(docker create carapaai/carapa-mail-deploy:$V /none) && docker cp "$cid:/bundle" "$R" && docker rm "$cid"
@@ -509,7 +509,7 @@ The script builds `carapamail:latest`, `snappymail:latest` and the patched `cara
 Instead of building, you can pull the released images from Docker Hub (amd64 only) and give them the local names the compose files use. Compose then starts them without building. Use the version of your checkout (`version` in `package.json`):
 
 ```bash
-V=0.9.0-beta.6
+V=0.9.0-beta.7
 docker pull carapaai/carapa-mail:$V          && docker tag carapaai/carapa-mail:$V carapamail:latest
 docker pull carapaai/carapa-mail-webmail:$V  && docker tag carapaai/carapa-mail-webmail:$V snappymail:latest      # webmail only
 docker pull carapaai/carapa-mail-postgres:$V-pg18 && docker tag carapaai/carapa-mail-postgres:$V-pg18 carapamail-postgres:18   # PostgreSQL only
