@@ -12,6 +12,13 @@
 ARG POSTGRES_IMAGE=postgres:17-alpine
 FROM ${POSTGRES_IMAGE}
 
+LABEL org.opencontainers.image.licenses="PostgreSQL" \
+      org.opencontainers.image.source="https://github.com/carapa-ai/carapa-mail"
+
+# The PostgreSQL License asks for its notice in every copy; the official image
+# does not ship it. COPYRIGHT is the upstream file (REL_18_4).
+COPY COPYRIGHT /usr/share/licenses/postgresql/COPYRIGHT
+
 RUN set -eux; \
     apk upgrade --no-cache; \
     apk add --no-cache su-exec; \

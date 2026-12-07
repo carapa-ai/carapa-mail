@@ -49,7 +49,6 @@ fi
 IMAGES=(
   "carapamail:latest|carapa-mail|$VERSION|1"
   "snappymail:latest|carapa-mail-webmail|$VERSION|1"
-  "carapamail-postgres:17|carapa-mail-postgres|$VERSION-pg17|0"
   "carapamail-postgres:18|carapa-mail-postgres|$VERSION-pg18|0"
 )
 

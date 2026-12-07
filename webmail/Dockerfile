@@ -10,7 +10,9 @@ ARG SNAPPYMAIL_VERSION=2.38.2
 
 LABEL org.opencontainers.image.title="snappymail" \
       org.opencontainers.image.description="SnappyMail webmail on Alpine (hardened)" \
-      org.opencontainers.image.version="${SNAPPYMAIL_VERSION}"
+      org.opencontainers.image.version="${SNAPPYMAIL_VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.source="https://github.com/carapa-ai/carapa-mail"
 
 # ── System packages ──────────────────────────────────────────────
 RUN apk upgrade --no-cache && apk add --no-cache \
@@ -90,6 +92,21 @@ RUN set -eux; \
     # Move data dir to persistent volume path
     mv /snappymail/data /var/lib/snappymail; \
     chown -R www-data:www-data /snappymail /var/lib/snappymail
+
+# ── License and source notice ────────────────────────────────────
+# SnappyMail is AGPL v3. Its release tarball has no license file, so the
+# upstream LICENSE (v2.38.2) is copied in, with directions to the source.
+COPY LICENSE-snappymail /usr/share/licenses/snappymail/LICENSE
+RUN printf '%s\n' \
+      "This image contains the SnappyMail ${SNAPPYMAIL_VERSION} release files, licensed under the" \
+      "GNU Affero General Public License version 3 (see LICENSE in this folder)." \
+      "SnappyMail's code is not changed; README.md and the _include.php sample are" \
+      "removed, and a settings file (include.php) and server configuration are added." \
+      "" \
+      "Source code:" \
+      "  SnappyMail: https://github.com/the-djmaze/snappymail/tree/v${SNAPPYMAIL_VERSION}" \
+      "  This image: https://github.com/carapa-ai/carapa-mail/tree/main/webmail" \
+      > /usr/share/licenses/snappymail/SOURCE
 
 # ── Config files ─────────────────────────────────────────────────
 # include.php — tells SnappyMail where data lives

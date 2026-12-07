@@ -6,7 +6,7 @@ All notable changes to CarapaMail are listed here. Versions follow [Semantic Ver
 
 ### Added
 
-- **Published Docker images** — `carapaai/carapa-mail`, `carapaai/carapa-mail-webmail` and the patched PostgreSQL images `carapaai/carapa-mail-postgres` (`<version>-pg17`, `<version>-pg18`) on Docker Hub, so an install can pull instead of build. `scripts/publish-images.sh` tags and pushes the locally built images; see "Using the published images" in the README.
+- **Published Docker images** — `carapaai/carapa-mail`, `carapaai/carapa-mail-webmail` and the patched PostgreSQL 18 image `carapaai/carapa-mail-postgres` (`<version>-pg18`) on Docker Hub, so a new install can pull instead of build. The webmail and PostgreSQL images carry their upstream license texts under `/usr/share/licenses/`. `scripts/publish-images.sh` tags and pushes the locally built images; see "Using the published images" in the README.
 
 ### Fixed
 

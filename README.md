@@ -465,9 +465,12 @@ Instead of building, you can pull the released images from Docker Hub (amd64 onl
 V=0.9.0-beta.6
 docker pull carapaai/carapa-mail:$V          && docker tag carapaai/carapa-mail:$V carapamail:latest
 docker pull carapaai/carapa-mail-webmail:$V  && docker tag carapaai/carapa-mail-webmail:$V snappymail:latest      # webmail only
-docker pull carapaai/carapa-mail-postgres:$V-pg17 && docker tag carapaai/carapa-mail-postgres:$V-pg17 carapamail-postgres:17   # PostgreSQL only
-docker pull carapaai/carapa-mail-postgres:$V-pg18 && docker tag carapaai/carapa-mail-postgres:$V-pg18 carapamail-postgres:18   # PostgreSQL 18 only
+docker pull carapaai/carapa-mail-postgres:$V-pg18 && docker tag carapaai/carapa-mail-postgres:$V-pg18 carapamail-postgres:18   # PostgreSQL only
 ```
+
+Only PostgreSQL 18 is published, for new installs with `docker-compose.postgres18.yml`. An existing PostgreSQL 17 install (`docker-compose.postgres.yml`) keeps building `carapamail-postgres:17` with `./build.sh`; PostgreSQL 18 cannot open its data without a migration.
+
+Licenses: SnappyMail is AGPL v3 and PostgreSQL uses the PostgreSQL License. Their license texts are in each image under `/usr/share/licenses/`; SnappyMail's source is the upstream [release](https://github.com/the-djmaze/snappymail/releases), and its image is built from [`webmail/`](webmail/).
 
 `docker compose up --build` (or `./build.sh`) rebuilds from source and replaces those local names again. Maintainers publish a release with `scripts/publish-images.sh --namespace <ns>` (dry run) and `--push` after `./build.sh`; it never logs in and refuses an image whose version label differs from `package.json`.
 
