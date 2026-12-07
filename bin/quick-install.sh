@@ -195,10 +195,10 @@ WEBMAIL=0
 if [[ "$WANT_WEBMAIL" -eq 1 || "$(state_get WEBMAIL)" == 1 ]]; then WEBMAIL=1; fi
 
 if [[ -n "$STATE_DB" && "$STATE_DB" != "$DB" ]]; then
-  die "this install uses $STATE_DB; switching to $DB would start with an empty database and does not move your data. Export it first (see README) and use a new --deploy-dir"
+  die "this install uses $STATE_DB; switching to $DB would start with an empty database and does not move your data. Keep using $STATE_DB, or remove the install on purpose (docker compose down -v, which deletes its data) before choosing the other database"
 fi
 if [[ -z "$STATE_DB" && "$DB" == sqlite ]] && docker volume inspect "${PROJECT}_pgdata${PG_MAJOR}" >/dev/null 2>&1; then
-  die "found a PostgreSQL $PG_MAJOR volume (${PROJECT}_pgdata${PG_MAJOR}) from an earlier CarapaMail install. Starting SQLite would show an empty install. Re-run with --postgres to keep using it, or pick a new --deploy-dir for a separate SQLite install"
+  die "found a PostgreSQL $PG_MAJOR volume (${PROJECT}_pgdata${PG_MAJOR}) from an earlier CarapaMail install. Starting SQLite would show an empty install. Re-run with --postgres to keep using it, or remove that install and its volumes on purpose first"
 fi
 if [[ "$DB" == postgres ]]; then
   if [[ -n "$STATE_PG" && "$STATE_PG" != "$PG_MAJOR" ]]; then
