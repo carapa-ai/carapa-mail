@@ -445,6 +445,53 @@ curl -X POST http://localhost:3200/rules \
 
 ## Docker
 
+### Quick install (Docker Hub, no git)
+
+CarapaMail installs from Docker Hub with one command; the git repository is for developers. You need Docker with the compose plugin and nothing else.
+
+```bash
+curl -fsSL https://carapa.ai/install | bash -s -- mail
+```
+
+Until that script is online, use the release bundle, a small `carapa-mail-deploy` image that carries the compose files, the prompts and the installer (the version is `version` in `package.json`; the bundle is extracted read-only and never written to):
+
+```bash
+V=0.9.0-beta.6
+R=${INSTALL_DIR:-$HOME/carapa}/releases/carapa-mail-$V
+mkdir -p "$(dirname "$R")"
+cid=$(docker create carapaai/carapa-mail-deploy:$V /none) && docker cp "$cid:/bundle" "$R" && docker rm "$cid"
+chmod -R a-w "$R"
+"$R/bin/quick-install.sh"
+```
+
+The installer pulls the images named in `MANIFEST.json`, starts CarapaMail and waits for `/health`. At the end it prints the setup URL (`http://localhost:3200/setup`) and the admin token file.
+
+| Option | Effect |
+|--------|--------|
+| `--deploy-dir <dir>` | `.env`, the generated `docker-compose.override.yml` and the install state (default `~/carapa/deploy/carapa-mail`) |
+| `--secrets-dir <dir>` | Docker secret files (default `~/.carapa/secrets/mail`) |
+| `--postgres` | PostgreSQL 18 instead of SQLite |
+| `--webmail` | Add SnappyMail webmail on `http://localhost:8888`; sets `ALLOW_INSECURE_AUTH=[REDACTED]` (see [Configuration](#configuration)) |
+| `--mcp` | Enable the MCP server (`MCP_ENABLED=true`, `MCP_PORT=3477`, `MCP_PUBLIC_URL=http://carapa-mail-carapamail-1:3477/mcp`) |
+| `--lan` | Publish SMTP, IMAP and HTTP on all interfaces (see below) |
+| `--image-namespace <ns>` | Docker Hub namespace of the images (default `carapaai`) |
+| `--images prebuilt\|build` | `prebuilt` (default in a bundle) pulls the published images; `build` (default in a git checkout) builds from source |
+| `--non-interactive` | Never prompt |
+
+What it sets up:
+
+- **Ports on 127.0.0.1.** SMTP, IMAP and the admin HTTP port are published on `127.0.0.1` only (`PUBLISH_ADDR=127.0.0.1` in `.env`), so they are not reachable from the LAN. `--lan` sets `PUBLISH_ADDR=0.0.0.0` and prints a warning: anyone who can reach the host can then reach them, and with `--webmail` plaintext logins are accepted. Inside the container `BIND_HOST` stays `0.0.0.0` (published ports need it). A re-run without `--lan` keeps what `.env` says; edit `PUBLISH_ADDR` to close the ports again.
+- **Secrets** in `~/.carapa/secrets/mail`: `carapa_mail_token`, `carapa_mail_encryption_key`, `carapa_mail_postgres` (with `--postgres`) and an empty `anthropic_api_key`. The container runs as UID 1000 and sees each file with its host owner and mode, and only root can hand files to another UID. So with host UID 1000 or root the files are mode 600 (owned by UID 1000); for any other user they are mode 644 inside a mode 700 directory, so other host users cannot reach them but the container can. No `sudo chown` is needed.
+- **Rule-only mode.** Without an LLM key it starts with `AI_FEATURES_ENABLED=false` (rules and security scanners only). To enable AI filtering, put the key in `<secrets dir>/anthropic_api_key`, set `AI_FEATURES_ENABLED=true` in `.env` and re-run the installer.
+- **Networks.** `docker-compose.yml` attaches CarapaMail to the external networks `egress_proxy` and `agent_egress`. CarapaMail itself does not need them (nothing in `src/` uses them); they are the CarapaBox networks, on which the box api-relay and sandbox agents reach CarapaMail. If CarapaBox created them, the installer joins them; standalone it creates them empty. The PostgreSQL 18 compose file does not declare them, so the installer adds them for that variant too.
+- **Re-run is safe.** Run the installer again, from a newer bundle, to update the images and compose files; `.env`, the secrets and the `store` volume are kept, and an unchanged install is not recreated. The database engine of an existing install and its PostgreSQL major version never change automatically: the installer refuses and explains (a PostgreSQL 17 volume needs `migrate-to-pg18.sh`, see [MIGRATION.md](MIGRATION.md)).
+
+Run the Compose commands the installer prints at the end (they carry the `-f` and `-p` flags) for logs, stop and restart. The project name is `carapa-mail`.
+
+### Manual / from source
+
+The rest of this section is the manual path: clone the repository, build or pull the images yourself, create the secrets and run `docker compose`. Docker Compose files bind SMTP, IMAP and HTTP to `127.0.0.1` unless `PUBLISH_ADDR` in `.env` says otherwise (`PUBLISH_ADDR=0.0.0.0` publishes them on every interface). Earlier versions of `docker-compose.yml` published them on all interfaces.
+
 ### Build
 
 ```bash
@@ -472,7 +519,7 @@ Only PostgreSQL 18 is published, for new installs with `docker-compose.postgres1
 
 Licenses: SnappyMail is AGPL v3 and PostgreSQL uses the PostgreSQL License. Their license texts are in each image under `/usr/share/licenses/`; SnappyMail's source is the upstream [release](https://github.com/the-djmaze/snappymail/releases), and its image is built from [`webmail/`](webmail/).
 
-`docker compose up --build` (or `./build.sh`) rebuilds from source and replaces those local names again. Maintainers publish a release with `scripts/publish-images.sh --namespace <ns>` (dry run) and `--push` after `./build.sh`; it never logs in and refuses an image whose version label differs from `package.json`.
+`docker compose up --build` (or `./build.sh`) rebuilds from source and replaces those local names again. Maintainers publish a release with `scripts/publish-images.sh --namespace <ns>` (dry run) and `--push` after `./build.sh`; it never logs in and refuses an image whose version label differs from `package.json`. It also builds and pushes `<ns>/carapa-mail-deploy:<version>` (never `:latest`) for the quick install, from the release tag `v<version>` with an explicit file allow-list (`BUNDLE_FILES` in the script); `--ref <git-ref>` builds it from another ref and `--bundle-only` builds just that image locally. Tag the release before publishing.
 
 ### Start / Stop
 
@@ -525,7 +572,8 @@ openssl rand -hex 24 | tr -d '\n' > secrets/carapa_mail_postgres   # PostgreSQL 
 chmod 600 secrets/*
 
 # .env.example sets BIND_HOST=0.0.0.0; without it the servers listen only inside the
-# container (default 127.0.0.1) and the published ports do not answer.
+# container (default 127.0.0.1) and the published ports do not answer. The host side is
+# limited by PUBLISH_ADDR (127.0.0.1 in .env.example).
 cp .env.example .env
 echo "SECRETS_DIR=$PWD/secrets" >> .env
 
@@ -718,7 +766,7 @@ Yahoo's IMAP servers corrupt the COMPRESS=DEFLATE stream (zlib "invalid distance
 
 By default, all servers bind to `127.0.0.1` (localhost only). To allow connections from other devices on your LAN:
 
-1. Set `BIND_HOST=0.0.0.0` in your `.env`
+1. Set `BIND_HOST=0.0.0.0` in your `.env`. With Docker, also set `PUBLISH_ADDR=0.0.0.0` (the compose files publish on `127.0.0.1` by default; the quick installer does it with `--lan`)
 2. If your mail client requires plaintext authentication (no TLS), also set `ALLOW_INSECURE_AUTH=true`
 
 > **Note:** `ALLOW_INSECURE_AUTH=true` disables STARTTLS/TLS on SMTP due to a limitation in the underlying `smtp-server` library. This means you must choose one mode:
