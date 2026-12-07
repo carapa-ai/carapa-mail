@@ -111,6 +111,10 @@ done
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin (v2) is required"
 docker info >/dev/null 2>&1 || die "cannot talk to the Docker daemon (is it running, and are you in the docker group?)"
+# The generated override drops networks with the `!override` tag (Compose 2.24.4).
+COMPOSE_VERSION="$(docker compose version --short 2>/dev/null | sed 's/^v//')"
+version_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" == "$2" ]]; }
+version_ge "${COMPOSE_VERSION:-0}" 2.24.4 || die "Docker Compose ${COMPOSE_VERSION:-(unknown version)} is too old; 2.24.4 or newer is required"
 
 # ── State, .env helpers ─────────────────────────────────────────────────────
 STATE_FILE="$DEPLOY_DIR/.install-state"
@@ -297,10 +301,20 @@ fi
 # ── Networks ────────────────────────────────────────────────────────────────
 # CarapaMail itself does not need these (nothing in src/ refers to them). They are the
 # CarapaBox networks: egress_proxy reaches the box api-relay, agent_egress is where sandbox
-# agents reach CarapaMail's MCP server by container name. Join them when they exist
-# (CarapaBox created them); otherwise create them empty so the compose files resolve.
+# agents reach CarapaMail's MCP server by container name. CarapaBox's egress-proxy Compose
+# project creates them as internal networks and refuses to start when a network of that
+# name exists that it did not create, so this installer never creates them: it joins the
+# ones that exist and leaves the others out. Re-run after installing CarapaBox to join them.
+JOIN_NETS=() MISSING_NETS=()
 for net in egress_proxy agent_egress; do
-  docker network inspect "$net" >/dev/null 2>&1 || docker network create "$net" >/dev/null
+  if docker network inspect "$net" >/dev/null 2>&1; then
+    JOIN_NETS+=("$net")
+    if [[ -z "$(docker network inspect -f '{{index .Labels "com.docker.compose.network"}}' "$net" 2>/dev/null)" ]]; then
+      log "Warning: the network $net was not created by CarapaBox. CarapaBox's egress proxy will not start while it exists; remove it (docker network rm $net, after stopping the containers on it) before installing CarapaBox."
+    fi
+  else
+    MISSING_NETS+=("$net")
+  fi
 done
 
 # ── Generated compose override ──────────────────────────────────────────────
@@ -317,8 +331,9 @@ YAML
     printf '    build:\n      context: %s\n' "$SRC"
   fi
   printf '    volumes:\n      - %s/prompts:/app/prompts:ro\n' "$SRC"
+  printf '    networks: !override\n      - default\n'
+  for net in ${JOIN_NETS[@]+"${JOIN_NETS[@]}"}; do printf '      - %s\n' "$net"; done
   if [[ "$DB" == postgres ]]; then
-    printf '    networks:\n      - default\n      - egress_proxy\n      - agent_egress\n'
     printf '  postgres:\n'
     if [[ "$IMAGES" == prebuilt ]]; then
       printf '    image: %s\n' "$IMG_PG"
@@ -331,20 +346,24 @@ YAML
     if [[ "$IMAGES" == prebuilt ]]; then printf '    image: %s\n' "$IMG_WEBMAIL"; fi
     printf '    volumes:\n      - %s/webmail/entrypoint.sh:/webmail-entrypoint.sh:ro\n' "$SRC"
   fi
-  if [[ "$DB" == postgres ]]; then
-    printf 'networks:\n  egress_proxy:\n    external: true\n  agent_egress:\n    external: true\n'
+  if [[ ${#JOIN_NETS[@]} -gt 0 ]]; then
+    printf 'networks:\n'
+    for net in "${JOIN_NETS[@]}"; do printf '  %s:\n    external: true\n' "$net"; done
   fi
 }
 generate_override | write_file "$OVERRIDE_FILE"
 
 STATE_PG_MAJOR=""
+# Only a namespace that was chosen (flag or earlier state) sticks; the default is not recorded.
+NAMESPACE_STATE=""
+if [[ "$NAMESPACE_SET" -eq 1 ]]; then NAMESPACE_STATE="$NAMESPACE"; fi
 if [[ "$DB" == postgres ]]; then STATE_PG_MAJOR="$PG_MAJOR"; fi
 write_file "$STATE_FILE" <<STATE
 DB=$DB
 WEBMAIL=$WEBMAIL
 PG_MAJOR=$STATE_PG_MAJOR
 VERSION=$VERSION
-NAMESPACE=$NAMESPACE
+NAMESPACE=$NAMESPACE_STATE
 STATE
 
 COMPOSE=(docker compose --project-directory "$DEPLOY_DIR" -p "$PROJECT" -f "$SRC/$COMPOSE_BASE")
@@ -413,6 +432,9 @@ if [[ "$PUBLISH_ADDR" == 127.0.0.1 ]]; then
   echo "  Ports:        SMTP, IMAP and HTTP are published on 127.0.0.1 only (re-run with --lan to open them)."
 else
   echo "  Ports:        published on $PUBLISH_ADDR. WARNING: $LAN_WARNING"
+fi
+if [[ ${#MISSING_NETS[@]} -gt 0 ]]; then
+  echo "  Networks:     not joined to ${MISSING_NETS[*]} (CarapaBox is not installed); re-run after installing CarapaBox"
 fi
 if [[ "$WEBMAIL" -eq 1 ]]; then echo "  Webmail:      http://localhost:$(env_get WEBMAIL_PORT | sed 's/^$/8888/')"; fi
 if [[ "$WANT_MCP" -eq 1 || "$(env_get MCP_ENABLED)" == true ]]; then

@@ -10,9 +10,18 @@ const REPO = resolve(import.meta.dir, '../..');
 // A fake `docker` (and `curl`) records every call; no Docker daemon or network is involved.
 const DOCKER_STUB = `#!/bin/sh
 echo "$@" >> "$STUB_LOG"
+eval "last=\\\${$#}"
 case "$1" in
+  compose) [ "$2" = version ] && [ "$3" = --short ] && echo "\${STUB_COMPOSE_VERSION:-2.30.0}" ;;
   volume) for v in $STUB_VOLUMES; do [ "$v" = "$3" ] && exit 0; done; exit 1 ;;
-  network|image) [ "$2" = inspect ] && exit 1 ;;
+  network)
+    if [ "$2" = inspect ]; then
+      for n in $STUB_NETWORKS; do
+        if [ "$n" = "$last" ]; then [ "$3" = -f ] && echo "\${STUB_NETWORK_LABEL-$last}"; exit 0; fi
+      done
+      exit 1
+    fi ;;
+  image) [ "$2" = inspect ] && exit 1 ;;
 esac
 exit 0
 `;
@@ -108,11 +117,51 @@ describe('quick-install.sh', () => {
     expect(override).not.toContain('build:');
 
     const calls = dockerCalls();
-    expect(calls).toContain('network create egress_proxy');
-    expect(calls).toContain('network create agent_egress');
+    // Without CarapaBox the networks are left out, never created: CarapaBox's egress
+    // proxy refuses to start when a network of that name exists that it did not create.
+    expect(calls).not.toContain('network create');
+    expect(override).toMatch(/    networks: !override\n      - default\n(?!      - )/);
+    expect(override).not.toContain('egress_proxy');
+    expect(r.out).toContain('not joined to egress_proxy agent_egress');
     expect(calls).toContain(`-p carapa-mail -f ${bundle}/docker-compose.yml -f ${deployDir()}/docker-compose.override.yml up -d --no-build`);
     expect(r.out).toContain('http://localhost:3200/setup');
     expect(r.out).toContain('published on 127.0.0.1 only');
+  });
+
+  test('joins the CarapaBox networks when they exist, for SQLite and PostgreSQL', () => {
+    for (const args of [[], ['--postgres']]) {
+      rmSync(join(root, 'home/carapa'), { recursive: true, force: true });
+      const r = run(args, { STUB_NETWORKS: 'egress_proxy agent_egress' });
+      expect(r.code).toBe(0);
+      expect(r.out).not.toContain('Warning');
+      const override = readFileSync(join(deployDir(), 'docker-compose.override.yml'), 'utf8');
+      expect(override).toContain('    networks: !override\n      - default\n      - egress_proxy\n      - agent_egress\n');
+      expect(override).toContain('networks:\n  egress_proxy:\n    external: true\n  agent_egress:\n    external: true\n');
+    }
+    expect(dockerCalls()).not.toContain('network create');
+  });
+
+  test('warns about a network of that name that CarapaBox did not create', () => {
+    const r = run([], { STUB_NETWORKS: 'egress_proxy', STUB_NETWORK_LABEL: '' });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('the network egress_proxy was not created by CarapaBox');
+  });
+
+  test('refuses a Docker Compose without the !override tag', () => {
+    const r = run([], { STUB_COMPOSE_VERSION: '2.24.3' });
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('2.24.4 or newer is required');
+  });
+
+  test('a re-run keeps full image references from MANIFEST.json (the default namespace is not recorded)', () => {
+    writeFileSync(join(bundle, 'MANIFEST.json'), JSON.stringify({
+      name: 'carapa-mail', version: '9.9.9-test', git_commit: 'abc',
+      images: { 'carapa-mail': 'reg.example.test/carapa-mail:9.9.9-test', 'carapa-mail-webmail': 'reg.example.test/carapa-mail-webmail:9.9.9-test', 'carapa-mail-postgres': 'reg.example.test/carapa-mail-postgres:9.9.9-test-pg18' },
+    }));
+    for (let i = 0; i < 2; i++) {
+      expect(run([]).code).toBe(0);
+      expect(readFileSync(join(deployDir(), 'docker-compose.override.yml'), 'utf8')).toContain('image: reg.example.test/carapa-mail:9.9.9-test');
+    }
   });
 
   test('re-run keeps .env, secrets and the override', () => {

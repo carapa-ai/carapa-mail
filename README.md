@@ -483,7 +483,7 @@ What it sets up:
 - **Ports on 127.0.0.1.** SMTP, IMAP and the admin HTTP port are published on `127.0.0.1` only (`PUBLISH_ADDR=127.0.0.1` in `.env`), so they are not reachable from the LAN. `--lan` sets `PUBLISH_ADDR=0.0.0.0` and prints a warning: anyone who can reach the host can then reach them, and with `--webmail` plaintext logins are accepted. Inside the container `BIND_HOST` stays `0.0.0.0` (published ports need it). A re-run without `--lan` keeps what `.env` says; edit `PUBLISH_ADDR` to close the ports again.
 - **Secrets** in `~/.carapa/secrets/mail`: `carapa_mail_token`, `carapa_mail_encryption_key`, `carapa_mail_postgres` (with `--postgres`) and an empty `anthropic_api_key`. The container runs as UID 1000 and sees each file with its host owner and mode, and only root can hand files to another UID. So with host UID 1000 or root the files are mode 600 (owned by UID 1000); for any other user they are mode 644 inside a mode 700 directory, so other host users cannot reach them but the container can. No `sudo chown` is needed.
 - **Rule-only mode.** Without an LLM key it starts with `AI_FEATURES_ENABLED=false` (rules and security scanners only). To enable AI filtering, put the key in `<secrets dir>/anthropic_api_key`, set `AI_FEATURES_ENABLED=true` in `.env` and re-run the installer.
-- **Networks.** `docker-compose.yml` attaches CarapaMail to the external networks `egress_proxy` and `agent_egress`. CarapaMail itself does not need them (nothing in `src/` uses them); they are the CarapaBox networks, on which the box api-relay and sandbox agents reach CarapaMail. If CarapaBox created them, the installer joins them; standalone it creates them empty. The PostgreSQL 18 compose file does not declare them, so the installer adds them for that variant too.
+- **Networks.** `docker-compose.yml` attaches CarapaMail to the external networks `egress_proxy` and `agent_egress`. CarapaMail itself does not need them (nothing in `src/` uses them); they are the CarapaBox networks, on which the box api-relay and sandbox agents reach CarapaMail. The installer joins the ones that exist (CarapaBox created them) and otherwise leaves them out. It never creates them: CarapaBox's egress proxy creates them as internal networks and refuses to start when a network of that name already exists. Install CarapaBox later and re-run the installer to join them. The generated override removes them with Compose's `!override` tag, so the installer needs Docker Compose 2.24.4 or newer.
 - **Re-run is safe.** Run the installer again, from a newer bundle, to update the images and compose files; `.env`, the secrets and the `store` volume are kept, and an unchanged install is not recreated. The database engine of an existing install and its PostgreSQL major version never change automatically: the installer refuses and explains (a PostgreSQL 17 volume needs `migrate-to-pg18.sh`, see [MIGRATION.md](MIGRATION.md)).
 
 Run the Compose commands the installer prints at the end (they carry the `-f` and `-p` flags) for logs, stop and restart. The project name is `carapa-mail`.
@@ -605,12 +605,16 @@ Back up the key you actually use: the secret file, your `CARAPA_MAIL_ENCRYPTION_
 
 Zero-config, single-container setup. Good for personal use and small deployments.
 
-`docker-compose.yml` attaches CarapaMail to two external networks, `egress_proxy` and `agent_egress`. Compose fails if they do not exist, so create them once:
+`docker-compose.yml` attaches CarapaMail to two external networks, `egress_proxy` and `agent_egress`. CarapaBox creates them; Compose fails if they do not exist. Do not create them yourself: CarapaBox's egress proxy creates them as internal networks and refuses to start when a network of that name already exists. Without CarapaBox, leave them out with a `docker-compose.override.yml` next to `docker-compose.yml` (Docker Compose 2.24.4 or newer):
 
-```bash
-docker network create egress_proxy
-docker network create agent_egress
+```yaml
+services:
+  carapamail:
+    networks: !override
+      - default
 ```
+
+If you created them with `docker network create` earlier, stop CarapaMail and remove them (`docker network rm egress_proxy agent_egress`) before installing CarapaBox.
 
 Then create the secrets and `.env` as shown above (skip `carapa_mail_postgres`) and start:
 

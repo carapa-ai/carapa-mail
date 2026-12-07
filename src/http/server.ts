@@ -102,7 +102,7 @@ export function startHttpServer(): http.Server {
         // No token configured — only allow local admin access
         req.carapamailAuth = { type: 'admin' };
       } else if (isPublic) {
-        req.carapamailAuth = (ALLOW_SIGNUP || pathname === '/setup' || isAttachmentDownload) ? { type: 'guest' } : { type: 'none' };
+        req.carapamailAuth = (ALLOW_SIGNUP || pathname === '/setup' || pathname === '/health' || isAttachmentDownload) ? { type: 'guest' } : { type: 'none' };
       }
     }
 

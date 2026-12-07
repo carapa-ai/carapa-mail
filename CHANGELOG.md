@@ -12,6 +12,11 @@ All notable changes to CarapaMail are listed here. Versions follow [Semantic Ver
 ### Changed
 
 - **Docker ports bind to localhost.** `docker-compose.yml` used to publish SMTP, IMAP and HTTP on all interfaces; it now uses `PUBLISH_ADDR` like the PostgreSQL files (default `127.0.0.1`). Set `PUBLISH_ADDR=0.0.0.0` in `.env` to keep LAN access.
+- **Do not create the CarapaBox networks by hand.** The README used to say `docker network create egress_proxy` / `agent_egress` for a standalone install. CarapaBox's egress proxy refuses to start when those networks exist without having been created by it, so a standalone install now leaves them out with a `docker-compose.override.yml` (see "SQLite" in the README). If you created them earlier, remove them before installing CarapaBox.
+
+### Fixed
+
+- **`/health` answers without authentication.** It returned 401 whenever an admin token was set and `ALLOW_SIGNUP` was off, so the Docker healthcheck never passed, the container stayed `unhealthy` and the webmail container (which waits for a healthy CarapaMail) never started.
 
 ## [0.9.0-beta.6] - 2026-12-07
 
