@@ -18,15 +18,6 @@ If your organization wants to use CarapaMail for commercial purposes, you need a
 - Your email data **never leaves your network** — CarapaMail is a local proxy, not a cloud service
 - The codebase is identical — there is no separate "enterprise edition"
 
-## Pricing
-
-| Plan | Mailboxes | Price |
-|------|-----------|-------|
-| Small team | Up to 50 | $500/year |
-| Organization | Unlimited | $2,000/year |
-
-Prices are per-instance. No per-seat fees, no usage metering, no license keys.
-
 ## How to buy
 
 Contact **hello@carapa.ai** with:

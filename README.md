@@ -763,4 +763,4 @@ This project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENS
 
 **Personal / self-hosted use** — free and unrestricted. Run it on your own server for yourself, your family, or your homelab.
 
-**Enterprise / commercial use** — requires a separate commercial license. Contact **hello@carapa.ai** for pricing and terms.
+**Enterprise / commercial use** — requires a separate commercial license. Contact **hello@carapa.ai** for terms.
