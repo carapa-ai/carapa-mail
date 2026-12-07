@@ -3,7 +3,6 @@ store
 .env*
 .git
 *.md
-LICENSE
 certs
 group
 groups

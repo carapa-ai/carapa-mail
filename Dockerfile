@@ -32,7 +32,7 @@ WORKDIR /app
 
 # Deps + source (Bun runs TS directly)
 COPY --from=build /app/node_modules node_modules/
-COPY package.json bun.lock tsconfig.json ./
+COPY package.json bun.lock tsconfig.json LICENSE ./
 COPY src/ src/
 COPY prompts/ prompts/
 
